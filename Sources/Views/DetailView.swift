@@ -3232,6 +3232,7 @@ struct PlayerScreen: View {
             }
 
             if !request.isLiveTv && !request.isTrailer {
+                let curUrl = activeStreams.indices.contains(currentIndex) ? activeStreams[currentIndex].url : nil
                 PlayerWatchPartySyncOverlay(
                     vlc: vlc,
                     media: WatchPartyMedia(
@@ -3241,6 +3242,9 @@ struct PlayerScreen: View {
                         poster: request.preview.poster,
                         episodeId: activeEpisodeId
                     ),
+                    currentStreamUrl: curUrl,
+                    langMode: activeLanguageMode == .vostfr ? "vostfr" : "vf",
+                    externalSubUrl: activeSelectedSub?.url,
                     showSheet: $showWatchPartySheet,
                     onToast: { presentLangToast($0) }
                 )

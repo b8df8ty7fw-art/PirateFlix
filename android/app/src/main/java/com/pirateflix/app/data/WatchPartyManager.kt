@@ -71,10 +71,23 @@ data class WatchPartyFloatingReaction(
     val author: String
 )
 
+data class WatchPartyRelayInfo(
+    val relayUrl: String,
+    val relayStartOffset: Double = 0.0,
+    val relayDuration: Double = 0.0,
+    val relaySubUrl: String? = null,
+    val relayServer: String = "",
+    val relayVersion: Long = 0L,
+    val relayTitle: String = "Watch Party",
+    val relayEpId: String? = null
+)
+
 object WatchPartyManager {
     private const val RELAY_BASE = "https://ntfy.envs.net"
     private const val TOPIC_PREFIX = "pirateflix-wp-"
     private const val SHARE_ORIGIN = "https://b8df8ty7fw-art.github.io/PirateFlix/"
+    // Serveur distant permanent HTTPS (PC éteint OK, 1 seul conteneur / 1 seule IP pour AllDebrid)
+    const val REMOTE_HTTPS_RELAY = "https://pinceflix-hls-v3.onrender.com"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val streamClient = OkHttpClient.Builder()
@@ -86,6 +99,10 @@ object WatchPartyManager {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
+    private val relayClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(55, TimeUnit.SECONDS)
+        .build()
 
     val clientId: String = "wp_and_${UUID.randomUUID().toString().take(8)}"
 
@@ -96,6 +113,19 @@ object WatchPartyManager {
     var hostId by mutableStateOf("")
         private set
     var hostOnly by mutableStateOf(false)
+        private set
+    var shareHostStream by mutableStateOf(true)
+        private set
+    var isGuestMode by mutableStateOf(false)
+        private set
+    var guestDisplayName by mutableStateOf("")
+    var remoteServerReady by mutableStateOf(false)
+        private set
+    var relayStatusText by mutableStateOf("🌐 Serveur distant HTTPS prêt (PC éteint OK • 1 IP AllDebrid)")
+        private set
+    var activeRelay by mutableStateOf<WatchPartyRelayInfo?>(null)
+        private set
+    var pendingOpenRelay by mutableStateOf<Pair<Long, WatchPartyRelayInfo>?>(null)
         private set
     var currentMedia by mutableStateOf<WatchPartyMedia?>(null)
         private set
@@ -118,8 +148,147 @@ object WatchPartyManager {
     private var seq = 0
     private var myDisplayName: String = "Ami"
     private var lastAutoOpenedKey: String = ""
+    private var lastRelaySourceUrl: String = ""
+    private var relayPublishing: Boolean = false
 
     val isActive: Boolean get() = roomCode.isNotBlank()
+
+    fun isAllowedRemoteRelayUrl(rawUrl: String?): Boolean {
+        val s = rawUrl?.trim().orEmpty()
+        if (!s.startsWith("https://", ignoreCase = true)) return false
+        if (s.contains("btih:", ignoreCase = true) || s.startsWith("magnet:", ignoreCase = true)) return false
+        val host = runCatching { java.net.URI(s).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isBlank()) return false
+        if (Regex("^(?:localhost|127\\.|10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|0\\.0\\.0\\.0)").containsMatchIn(host)) return false
+        if (host.endsWith(".trycloudflare.com") || host.endsWith(".workers.dev") || host.endsWith(".local")) return false
+        return true
+    }
+
+    fun prewakeRemoteRelay() {
+        scope.launch {
+            runCatching {
+                val req = Request.Builder().url("$REMOTE_HTTPS_RELAY/health").get().build()
+                relayClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        withContext(Dispatchers.Main) {
+                            remoteServerReady = true
+                            if (activeRelay == null) {
+                                relayStatusText = "🛡️ Serveur distant HTTPS prêt (PC éteint OK • 1 IP AllDebrid)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun setShareHostStreamEnabled(enabled: Boolean) {
+        if (!isHost) return
+        shareHostStream = enabled
+        if (enabled) {
+            relayStatusText = "🛡️ Partage HTTPS distant activé (1 IP AllDebrid)"
+            prewakeRemoteRelay()
+        } else {
+            activeRelay = null
+            lastRelaySourceUrl = ""
+            relayStatusText = "Partage HTTPS désactivé (chaque membre utilise son addon)."
+        }
+    }
+
+    fun publishHostRemoteRelay(
+        rawStreamUrl: String?,
+        startSec: Double,
+        langMode: String,
+        title: String,
+        episodeId: String?,
+        externalSubUrl: String? = null
+    ) {
+        val raw = rawStreamUrl?.trim().orEmpty()
+        if (!isActive || !isHost || !shareHostStream) return
+        if (!raw.startsWith("https://", ignoreCase = true)) return
+        if (raw.startsWith(REMOTE_HTTPS_RELAY, ignoreCase = true)) return
+        if (relayPublishing || (raw == lastRelaySourceUrl && activeRelay != null)) return
+        relayPublishing = true
+        lastRelaySourceUrl = raw
+        scope.launch {
+            withContext(Dispatchers.Main) {
+                relayStatusText = "⏳ Préparation du flux HTTPS distant (protection AllDebrid 1 IP)..."
+            }
+            val safeStart = startSec.toInt().coerceAtLeast(0)
+            val safeLang = langMode.lowercase().ifBlank { "vf" }
+            val qs = "url=${URLEncoder.encode(raw, "UTF-8")}&t=$safeStart&lang=${URLEncoder.encode(safeLang, "UTF-8")}&single=1&hevc=0"
+            var json: JSONObject? = null
+            repeat(2) { attempt ->
+                if (json != null) return@repeat
+                runCatching {
+                    val req = Request.Builder().url("$REMOTE_HTTPS_RELAY/hls/start?$qs").get().build()
+                    relayClient.newCall(req).execute().use { resp ->
+                        val txt = resp.body?.string().orEmpty()
+                        val o = JSONObject(txt)
+                        if (resp.isSuccessful && o.optBoolean("ok", false) && o.optString("playlistUrl").isNotBlank()) {
+                            json = o
+                        }
+                    }
+                }
+                if (json == null && attempt == 0) delay(1500)
+            }
+            relayPublishing = false
+            val data = json
+            if (data == null) {
+                lastRelaySourceUrl = ""
+                withContext(Dispatchers.Main) {
+                    relayStatusText = "⚠️ Relais HTTPS distant occupé — lecture locale conservée."
+                }
+                return@launch
+            }
+            val pPath = data.optString("playlistUrl")
+            val fullPlaylist = if (pPath.startsWith("http")) pPath else "$REMOTE_HTTPS_RELAY$pPath"
+            var subUrl: String? = null
+            val subsArr = data.optJSONArray("subtitleTracks")
+            if (subsArr != null && subsArr.length() > 0) {
+                for (i in 0 until subsArr.length()) {
+                    val so = subsArr.optJSONObject(i) ?: continue
+                    val u = so.optString("url", "")
+                    if (u.isNotBlank() && (so.optBoolean("isFrench", false) || subUrl == null)) {
+                        subUrl = if (u.startsWith("http")) u else "$REMOTE_HTTPS_RELAY$u"
+                        if (so.optBoolean("isFrench", false)) break
+                    }
+                }
+            }
+            if (subUrl == null && !externalSubUrl.isNullOrBlank() && externalSubUrl.startsWith("https://")) {
+                subUrl = "$REMOTE_HTTPS_RELAY/proxy/sub?url=${URLEncoder.encode(externalSubUrl, "UTF-8")}"
+            }
+            val info = WatchPartyRelayInfo(
+                relayUrl = fullPlaylist,
+                relayStartOffset = data.optDouble("startOffset", safeStart.toDouble()),
+                relayDuration = data.optDouble("duration", 0.0),
+                relaySubUrl = subUrl,
+                relayServer = REMOTE_HTTPS_RELAY,
+                relayVersion = System.currentTimeMillis(),
+                relayTitle = title.ifBlank { currentMedia?.name ?: "Watch Party" },
+                relayEpId = episodeId
+            )
+            withContext(Dispatchers.Main) {
+                activeRelay = info
+                remoteServerReady = true
+                relayStatusText = "🟢 Flux HTTPS distant actif • Invités sans compte OK • 1 IP AllDebrid"
+                lastToast = System.currentTimeMillis() to "🛡️ Flux HTTPS distant partagé (AllDebrid protégé)"
+            }
+            val payload = JSONObject()
+                .put("op", "relay")
+                .put("hostId", clientId)
+                .put("hostName", myDisplayName)
+                .put("hostOnly", hostOnly)
+                .put("relay", relayToJson(info))
+                .put("pos", lastKnownHostPosSec.coerceAtLeast(safeStart.toDouble()))
+                .put("playing", true)
+                .put("seq", ++seq)
+            currentMedia?.let { payload.put("media", mediaToJson(it)) }
+            publish(payload)
+        }
+    }
+
+    fun clearPendingOpenRelay() { pendingOpenRelay = null }
 
     fun generateCode(): String {
         val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -182,10 +351,12 @@ object WatchPartyManager {
         return code
     }
 
-    fun joinRoom(rawInput: String, myName: String): Boolean {
+    fun joinRoom(rawInput: String, myName: String, guestMode: Boolean = false): Boolean {
         val parsed = parseShareInput(rawInput) ?: return false
+        isGuestMode = guestMode
+        if (guestMode) guestDisplayName = myName.trim().ifBlank { "Invité" }.take(24)
         connectRoom(parsed.first, asHost = false, initialMedia = parsed.second, myName = myName)
-        if (parsed.second != null) {
+        if (parsed.second != null && !guestMode) {
             val k = "${parsed.second!!.type}:${parsed.second!!.id}:${parsed.second!!.episodeId.orEmpty()}"
             lastAutoOpenedKey = k
             pendingOpenMedia = System.currentTimeMillis() to parsed.second!!
@@ -194,15 +365,20 @@ object WatchPartyManager {
     }
 
     private fun connectRoom(code: String, asHost: Boolean, initialMedia: WatchPartyMedia?, myName: String) {
+        val keepGuest = isGuestMode && !asHost
         disconnectInternal(sendBye = false)
-        myDisplayName = myName.trim().ifBlank { "Ami" }.take(24)
+        isGuestMode = keepGuest
+        myDisplayName = myName.trim().ifBlank { if (keepGuest) "Invité" else "Ami" }.take(24)
         roomCode = code
         isHost = asHost
         hostId = if (asHost) clientId else ""
         hostOnly = false
         currentMedia = initialMedia
         lastAutoOpenedKey = ""
-        statusText = if (asHost) "🟢 Hôte • Synchro active" else "🟢 Connecté • Synchro active"
+        lastRelaySourceUrl = ""
+        activeRelay = null
+        if (asHost && shareHostStream) prewakeRemoteRelay()
+        statusText = if (asHost) "🟢 Hôte • Synchro active" else if (keepGuest) "🛡️ Mode Invité • En attente du flux HTTPS" else "🟢 Connecté • Synchro active"
         members.clear()
         members.add(WatchPartyMember(clientId, myDisplayName, asHost, System.currentTimeMillis()))
         chatMessages.clear()
@@ -253,6 +429,9 @@ object WatchPartyManager {
         isHost = false
         hostId = ""
         hostOnly = false
+        isGuestMode = false
+        activeRelay = null
+        lastRelaySourceUrl = ""
         currentMedia = null
         members.clear()
         statusText = "Déconnecté"
@@ -299,6 +478,7 @@ object WatchPartyManager {
                 .put("playing", playing)
                 .put("seq", ++seq)
             if (m != null) obj.put("media", mediaToJson(m))
+            activeRelay?.let { obj.put("relay", relayToJson(it)) }
             publish(obj)
         }
     }
@@ -331,6 +511,33 @@ object WatchPartyManager {
     }
 
     fun clearPendingOpenMedia() { pendingOpenMedia = null }
+
+    private fun relayToJson(r: WatchPartyRelayInfo): JSONObject = JSONObject()
+        .put("relayUrl", r.relayUrl)
+        .put("relayStartOffset", r.relayStartOffset)
+        .put("relayDuration", r.relayDuration)
+        .put("relaySubUrl", r.relaySubUrl ?: "")
+        .put("relayServer", r.relayServer)
+        .put("relayVersion", r.relayVersion)
+        .put("relayTitle", r.relayTitle)
+        .put("relayEpId", r.relayEpId ?: JSONObject.NULL)
+
+    private fun parseRelayJson(o: JSONObject?): WatchPartyRelayInfo? {
+        if (o == null) return null
+        val u = o.optString("relayUrl", "").trim()
+        if (!isAllowedRemoteRelayUrl(u)) return null
+        val sub = o.optString("relaySubUrl", "").trim().takeIf { isAllowedRemoteRelayUrl(it) }
+        return WatchPartyRelayInfo(
+            relayUrl = u,
+            relayStartOffset = o.optDouble("relayStartOffset", 0.0),
+            relayDuration = o.optDouble("relayDuration", 0.0),
+            relaySubUrl = sub,
+            relayServer = o.optString("relayServer", REMOTE_HTTPS_RELAY),
+            relayVersion = o.optLong("relayVersion", System.currentTimeMillis()),
+            relayTitle = o.optString("relayTitle", "Watch Party").ifBlank { "Watch Party" },
+            relayEpId = if (o.isNull("relayEpId")) null else o.optString("relayEpId", "").takeIf { it.isNotBlank() }
+        )
+    }
 
     private fun mediaToJson(m: WatchPartyMedia): JSONObject = JSONObject()
         .put("id", m.id.substringBefore(":"))
@@ -404,6 +611,7 @@ object WatchPartyManager {
                                 .put("playing", lastKnownHostPlaying)
                                 .put("seq", ++seq)
                             if (m != null) obj.put("media", mediaToJson(m))
+                            activeRelay?.let { obj.put("relay", relayToJson(it)) }
                             publish(obj)
                         }
                     }
@@ -412,12 +620,39 @@ object WatchPartyManager {
                     members.removeAll { it.id == senderId }
                     addChat("", "$senderName a quitté la salle.", isSystem = true)
                 }
+                "relay" -> {
+                    if (msgHostId.isNotBlank()) hostId = msgHostId
+                    if (msg.has("hostOnly")) hostOnly = msg.optBoolean("hostOnly", false)
+                    val m = parseMediaJson(msg.optJSONObject("media"))
+                    if (m != null) currentMedia = m
+                    val r = parseRelayJson(msg.optJSONObject("relay"))
+                    if (r != null) {
+                        val changed = activeRelay?.relayVersion != r.relayVersion || activeRelay?.relayUrl != r.relayUrl
+                        activeRelay = r
+                        relayStatusText = "🛡️ Flux HTTPS sécurisé reçu (0 compte requis)"
+                        if (changed) {
+                            addChat("", "🛡️ Flux HTTPS distant reçu (${r.relayTitle}).", isSystem = true)
+                            pendingOpenRelay = System.currentTimeMillis() to r
+                        }
+                        val playing = msg.optBoolean("playing", true)
+                        val targetPos = msg.optDouble("pos", 0.0) + if (playing) latencySec else 0.0
+                        remoteControl = WatchPartyRemoteControl(System.currentTimeMillis(), "state", targetPos, playing, senderName, forceSeek = true)
+                    }
+                }
                 "state" -> {
                     if (msgHostId.isNotBlank()) hostId = msgHostId
                     if (msg.has("hostOnly")) hostOnly = msg.optBoolean("hostOnly", false)
                     val m = parseMediaJson(msg.optJSONObject("media"))
-                    if (m != null) {
-                        currentMedia = m
+                    if (m != null) currentMedia = m
+                    val r = parseRelayJson(msg.optJSONObject("relay"))
+                    if (r != null) {
+                        val changed = activeRelay?.relayVersion != r.relayVersion || activeRelay?.relayUrl != r.relayUrl
+                        activeRelay = r
+                        relayStatusText = "🛡️ Flux HTTPS sécurisé reçu (0 compte requis)"
+                        if (changed) {
+                            pendingOpenRelay = System.currentTimeMillis() to r
+                        }
+                    } else if (m != null && !isGuestMode) {
                         val k = "${m.type}:${m.id}:${m.episodeId.orEmpty()}"
                         if (k != lastAutoOpenedKey) {
                             lastAutoOpenedKey = k

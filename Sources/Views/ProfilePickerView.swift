@@ -166,6 +166,7 @@ struct ProfilePickerView: View {
     @State private var showCameraPicker: Bool = false
     #endif
     @State private var showNuvioLogin = false
+    @State private var showGuestWatchParty = false
     @State private var nuvioLoginMode = "qr" // "qr" (prioritaire) | "email"
     @State private var nuvioEmailInput = ""
     @State private var nuvioPasswordInput = ""
@@ -268,6 +269,14 @@ struct ProfilePickerView: View {
                             .font(.headline.bold())
                         }
                         .buttonStyle(PirateFlixFocusPillButtonStyle(isSelected: true, accentColor: appState.nuvioEmail != nil ? .green : AppBrandTheme.accent, horizontalPadding: 24, verticalPadding: 13))
+
+                        Button {
+                            showGuestWatchParty = true
+                        } label: {
+                            Label("Watch Party (Invité)", systemImage: "person.2.fill")
+                                .font(.headline.bold())
+                        }
+                        .buttonStyle(PirateFlixFocusPillButtonStyle(isSelected: false, horizontalPadding: 22, verticalPadding: 13))
                     }
                     #if os(tvOS)
                     .focusSection()
@@ -275,6 +284,10 @@ struct ProfilePickerView: View {
 
                     Spacer()
                 }
+            }
+            .sheet(isPresented: $showGuestWatchParty) {
+                WatchPartySheetView(contextMedia: nil, isCurrentlyPlaying: false, forceGuestMode: appState.activeProfile == nil)
+                    .environmentObject(appState)
             }
             .sheet(isPresented: $showEditor) {
                 let isTvProf = editingProfile.map { appState.isProfileTvMode($0) } ?? false

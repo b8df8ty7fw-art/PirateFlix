@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import com.pirateflix.app.data.WatchPartyManager
@@ -38,14 +39,18 @@ fun WatchPartyDialog(
     appState: AppState,
     contextMedia: WatchPartyMedia?,
     isCurrentlyPlaying: Boolean = false,
+    forceGuestMode: Boolean = false,
     onStartPlayback: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val myName = appState.activeProfile?.name?.takeIf { it.isNotBlank() } ?: "Ami"
+    val isGuest = forceGuestMode || appState.activeProfile == null
+    var guestNameInput by remember { mutableStateOf(WatchPartyManager.guestDisplayName.ifBlank { appState.activeProfile?.name ?: "Invité" }) }
+    val myName = if (isGuest) guestNameInput.trim().ifBlank { "Invité" } else (appState.activeProfile?.name?.takeIf { it.isNotBlank() } ?: "Ami")
     var joinInput by remember { mutableStateOf("") }
     var joinError by remember { mutableStateOf<String?>(null) }
     var chatInput by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { WatchPartyManager.prewakeRemoteRelay() }
     var copyBanner by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(copyBanner) {
@@ -168,7 +173,23 @@ fun WatchPartyDialog(
                                 onCheckedChange = { WatchPartyManager.setHostOnlyMode(it) }
                             )
                         }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("🛡️ Relais HTTPS Invités (1 IP AllDebrid)", color = Color(0xFFBAE6FD), fontSize = 12.sp)
+                            Switch(
+                                checked = WatchPartyManager.shareHostStream,
+                                onCheckedChange = { WatchPartyManager.setShareHostStreamEnabled(it) }
+                            )
+                        }
                     }
+                    Text(
+                        WatchPartyManager.relayStatusText,
+                        color = Color(0xFF7DD3FC),
+                        fontSize = 11.sp
+                    )
 
                     // Réactions rapides
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -275,7 +296,21 @@ fun WatchPartyDialog(
                         HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     }
 
-                    Text("Rejoindre une Watch Party", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(
+                        if (isGuest) "Mode Invité (0 compte • 0 addon • HTTPS sécurisé)" else "Rejoindre une Watch Party",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    if (isGuest) {
+                        OutlinedTextField(
+                            value = guestNameInput,
+                            onValueChange = { guestNameInput = it.take(24) },
+                            singleLine = true,
+                            placeholder = { Text("Votre prénom (ex. Alex)", fontSize = 12.sp) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     OutlinedTextField(
                         value = joinInput,
                         onValueChange = { joinInput = it; joinError = null },
@@ -285,10 +320,10 @@ fun WatchPartyDialog(
                     )
                     joinError?.let { Text(it, color = Color(0xFFFCA5A5), fontSize = 12.sp) }
                     PirateFlixFocusButton(
-                        text = "🚀 Rejoindre la salle",
+                        text = if (isGuest) "🚀 Rejoindre en mode Invité" else "🚀 Rejoindre la salle",
                         primary = true,
                         onClick = {
-                            if (WatchPartyManager.joinRoom(joinInput, myName)) {
+                            if (WatchPartyManager.joinRoom(joinInput, myName, guestMode = isGuest)) {
                                 joinInput = ""
                                 joinError = null
                             } else {
@@ -310,6 +345,9 @@ fun BoxScope.PlayerWatchPartyOverlay(
     appState: AppState,
     exoPlayer: ExoPlayer,
     media: WatchPartyMedia,
+    currentStreamUrl: String?,
+    langMode: String,
+    externalSubUrl: String?,
     enabled: Boolean,
     showModal: Boolean,
     onOpenModal: () -> Unit,
@@ -317,6 +355,42 @@ fun BoxScope.PlayerWatchPartyOverlay(
     showToast: (String) -> Unit
 ) {
     var floatingReactText by remember { mutableStateOf<String?>(null) }
+    var lastAppliedRelayUrl by remember { mutableStateOf("") }
+
+    // BOUCLIER ALLDEBRID 1 IP (Hôte -> serveur distant HTTPS) :
+    // Dès que l'hôte a Watch Party + Partage HTTPS activé, publie la source sur le serveur distant HTTPS
+    // et bascule ExoPlayer de l'hôte sur le même flux relais (1 seule IP AllDebrid, PC éteint OK !).
+    LaunchedEffect(enabled, WatchPartyManager.roomCode, WatchPartyManager.isHost, WatchPartyManager.shareHostStream, currentStreamUrl) {
+        if (!enabled || !WatchPartyManager.isActive || !WatchPartyManager.isHost || !WatchPartyManager.shareHostStream) return@LaunchedEffect
+        val raw = currentStreamUrl?.trim().orEmpty()
+        if (raw.startsWith("https://") && !raw.startsWith(WatchPartyManager.REMOTE_HTTPS_RELAY, ignoreCase = true)) {
+            val posSec = (exoPlayer.currentPosition / 1000.0).coerceAtLeast(0.0)
+            WatchPartyManager.publishHostRemoteRelay(
+                rawStreamUrl = raw,
+                startSec = posSec,
+                langMode = langMode,
+                title = media.name,
+                episodeId = media.episodeId,
+                externalSubUrl = externalSubUrl
+            )
+        }
+    }
+
+    val activeRelay = WatchPartyManager.activeRelay
+    LaunchedEffect(activeRelay?.relayVersion, activeRelay?.relayUrl) {
+        val r = activeRelay ?: return@LaunchedEffect
+        if (!enabled || !WatchPartyManager.isActive) return@LaunchedEffect
+        if (r.relayUrl.isBlank() || r.relayUrl == lastAppliedRelayUrl) return@LaunchedEffect
+        if (currentStreamUrl == r.relayUrl) {
+            lastAppliedRelayUrl = r.relayUrl
+            return@LaunchedEffect
+        }
+        lastAppliedRelayUrl = r.relayUrl
+        WatchPartyManager.suppressLocalUntilMs = System.currentTimeMillis() + 2500L
+        exoPlayer.setMediaItem(MediaItem.fromUri(r.relayUrl))
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
 
     val wpRemote = WatchPartyManager.remoteControl
     LaunchedEffect(wpRemote?.nonce) {

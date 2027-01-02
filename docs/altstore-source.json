@@ -18,9 +18,9 @@
       "category": "entertainment",
       "versions": [
         {
-          "version": "7.5.0",
+          "version": "7.6.0",
           "date": "2027-01-02",
-          "localizedDescription": "v7.5.0 : Continuité automatique du flux fonctionnel sur les épisodes suivants — dès qu'un flux fonctionne sur un épisode, tous les épisodes suivants se lancent automatiquement sur le même pack/flux (bingeGroup + release + fournisseur + qualité/langue) avec badge « Même flux ».",
+          "localizedDescription": "v7.6.0 : Watch Party Mode Invité (0 compte, 0 addon) + Relais HTTPS serveur distant (PC éteint OK) avec protection AllDebrid 1 IP sur iOS, iPadOS, macOS et tvOS.",
           "downloadURL": "https://github.com/b8df8ty7fw-art/PirateFlix/releases/latest/download/PirateFlix-iOS-iPadOS-macOS.ipa",
           "size": 85000000,
           "minOSVersion": "17.0"

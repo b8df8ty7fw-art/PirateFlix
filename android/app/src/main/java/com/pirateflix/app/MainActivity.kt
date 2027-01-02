@@ -143,8 +143,9 @@ class MainActivity : ComponentActivity() {
     private fun handleWatchPartyIntent(intent: android.content.Intent?) {
         val dataStr = intent?.dataString ?: return
         if (dataStr.contains("wp=") || dataStr.startsWith("pirateflix://wp/", ignoreCase = true)) {
-            val myName = appState.activeProfile?.name?.takeIf { it.isNotBlank() } ?: "Ami"
-            com.pirateflix.app.data.WatchPartyManager.joinRoom(dataStr, myName)
+            val isGuest = appState.activeProfile == null
+            val myName = appState.activeProfile?.name?.takeIf { it.isNotBlank() } ?: "Invité"
+            com.pirateflix.app.data.WatchPartyManager.joinRoom(dataStr, myName, guestMode = isGuest)
         }
     }
 
@@ -227,6 +228,43 @@ private fun PirateFlixRoot(appState: AppState) {
             appState.openDetail(media.toPreview(), resumeEpId = media.episodeId)
         }
     }
+    // Mode Invité (0 compte / 0 addon) & Relais HTTPS distant : lance directement le lecteur sur le flux relais !
+    val wpRelayOpen = com.pirateflix.app.data.WatchPartyManager.pendingOpenRelay
+    LaunchedEffect(wpRelayOpen?.first) {
+        val relay = wpRelayOpen?.second ?: return@LaunchedEffect
+        com.pirateflix.app.data.WatchPartyManager.clearPendingOpenRelay()
+        if (appState.activePlayback?.streams?.firstOrNull()?.url == relay.relayUrl) return@LaunchedEffect
+        appState.showIntroNow = false
+        val m = com.pirateflix.app.data.WatchPartyManager.currentMedia
+        val prev = m?.toPreview() ?: com.pirateflix.app.data.MetaPreview(
+            id = "wp_${com.pirateflix.app.data.WatchPartyManager.roomCode}",
+            type = "movie",
+            name = relay.relayTitle
+        )
+        val relaySubList = relay.relaySubUrl?.let { u ->
+            listOf(com.pirateflix.app.data.StremioSubtitle(id = "wp_sub", url = u, lang = "fre"))
+        } ?: emptyList()
+        appState.activePlayback = com.pirateflix.app.data.PlaybackRequest(
+            preview = prev,
+            streams = listOf(
+                com.pirateflix.app.data.StremioStream(
+                    name = "🛡️ Relais HTTPS Watch Party",
+                    title = relay.relayTitle,
+                    description = "Serveur distant HTTPS (Mode Invité • 1 IP AllDebrid)",
+                    url = relay.relayUrl
+                )
+            ),
+            startIndex = 0,
+            subtitles = relaySubList,
+            selectedSubtitle = relaySubList.firstOrNull(),
+            title = relay.relayTitle,
+            episodeId = relay.relayEpId,
+            episodeTitle = null,
+            allEpisodes = emptyList(),
+            startAtSeconds = 0.0,
+            canonicalContentId = prev.id
+        )
+    }
     BackHandler(enabled = appState.activePlayback != null || appState.activeDetailPreview != null || appState.activePerson != null || (appState.showProfilePicker && appState.activeProfile != null)) {
         when {
             appState.activePlayback != null -> {
@@ -285,11 +323,6 @@ private fun PirateFlixRoot(appState: AppState) {
 
         if (!appState.showIntroNow) {
             when {
-                appState.showProfilePicker || appState.activeProfile == null -> {
-                    Box(Modifier.fillMaxSize().background(Color(0xFF0A0A0F))) {
-                        ProfilePickerScreen(appState = appState)
-                    }
-                }
                 appState.activePlayback != null -> {
                     val pb = appState.activePlayback!!
                     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -298,14 +331,23 @@ private fun PirateFlixRoot(appState: AppState) {
                                 appState = appState,
                                 request = pb,
                                 onExit = {
-                                    appState.exitPlaybackToDetail(
-                                        preview = pb.preview,
-                                        episodeId = appState.activeDetailResumeEpId ?: pb.episodeId,
-                                        isLiveTv = pb.tvChannel != null
-                                    )
+                                    if (appState.activeProfile == null) {
+                                        appState.activePlayback = null
+                                    } else {
+                                        appState.exitPlaybackToDetail(
+                                            preview = pb.preview,
+                                            episodeId = appState.activeDetailResumeEpId ?: pb.episodeId,
+                                            isLiveTv = pb.tvChannel != null
+                                        )
+                                    }
                                 }
                             )
                         }
+                    }
+                }
+                appState.showProfilePicker || appState.activeProfile == null -> {
+                    Box(Modifier.fillMaxSize().background(Color(0xFF0A0A0F))) {
+                        ProfilePickerScreen(appState = appState)
                     }
                 }
                 appState.activeDetailPreview != null -> {

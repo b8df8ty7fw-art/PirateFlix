@@ -10,15 +10,25 @@ struct WatchPartySheetView: View {
 
     let contextMedia: WatchPartyMedia?
     var isCurrentlyPlaying: Bool = false
+    var forceGuestMode: Bool = false
     var onStartPlayback: (() -> Void)? = nil
 
+    @State private var guestNameInput: String = ""
     @State private var joinInput: String = ""
     @State private var joinError: String? = nil
     @State private var chatInput: String = ""
     @State private var copiedNotice: Bool = false
 
+    private var isGuest: Bool {
+        forceGuestMode || appState.activeProfile == nil
+    }
+
     private var myName: String {
-        appState.activeProfile?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if isGuest {
+            let trimmed = guestNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Invité" : trimmed
+        }
+        return appState.activeProfile?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? appState.activeProfile!.name
             : "Ami"
     }
@@ -41,6 +51,12 @@ struct WatchPartySheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Fermer") { dismiss() }
                 }
+            }
+            .onAppear {
+                if guestNameInput.isEmpty {
+                    guestNameInput = wp.guestDisplayName.isEmpty ? (appState.activeProfile?.name ?? "Invité") : wp.guestDisplayName
+                }
+                wp.prewakeRemoteRelay()
             }
         }
     }
@@ -120,7 +136,15 @@ struct WatchPartySheetView: View {
                 set: { wp.setHostOnlyMode($0) }
             ))
             .foregroundStyle(.white)
+            Toggle("🛡️ Partager mon flux HTTPS aux invités (1 IP AllDebrid)", isOn: Binding(
+                get: { wp.shareHostStream },
+                set: { wp.setShareHostStreamEnabled($0) }
+            ))
+            .foregroundStyle(Color(red: 0.73, green: 0.90, blue: 0.99))
         }
+        Text(wp.relayStatusText)
+            .font(.caption2)
+            .foregroundStyle(Color(red: 0.49, green: 0.83, blue: 0.99))
 
         HStack(spacing: 8) {
             ForEach(["😂", "🔥", "😱", "❤️", "👏", "🍿"], id: \.self) { em in
@@ -215,12 +239,20 @@ struct WatchPartySheetView: View {
         }
 
         VStack(alignment: .leading, spacing: 10) {
-            Text("Rejoindre une Watch Party")
+            Text(isGuest ? "Mode Invité (0 compte • 0 addon • HTTPS)" : "Rejoindre une Watch Party")
                 .font(.headline.bold())
                 .foregroundStyle(.white)
-            Text("Collez le lien partagé par votre ami ou tapez simplement son code à 6 caractères.")
+            Text(isGuest
+                 ? "Entrez votre prénom et le code ou lien partagé par votre ami. Aucun compte Nuvio ni addon requis."
+                 : "Collez le lien partagé par votre ami ou tapez simplement son code à 6 caractères.")
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.72))
+            if isGuest {
+                TextField("Votre prénom (ex. Alex)", text: $guestNameInput)
+                    #if !os(tvOS)
+                    .textFieldStyle(.roundedBorder)
+                    #endif
+            }
             TextField("Lien PirateFlix ou code (ex. PF4K9M)", text: $joinInput)
                 #if !os(tvOS)
                 .textFieldStyle(.roundedBorder)
@@ -232,14 +264,14 @@ struct WatchPartySheetView: View {
                     .foregroundStyle(Color(red: 0.99, green: 0.65, blue: 0.65))
             }
             Button {
-                if wp.joinRoom(rawInput: joinInput, myName: myName) {
+                if wp.joinRoom(rawInput: joinInput, myName: myName, guestMode: isGuest) {
                     joinInput = ""
                     joinError = nil
                 } else {
                     joinError = "Code ou lien Watch Party invalide."
                 }
             } label: {
-                Text("🚀 Rejoindre la salle")
+                Text(isGuest ? "🚀 Rejoindre en mode Invité" : "🚀 Rejoindre la salle")
                     .font(.subheadline.bold())
                     .frame(maxWidth: .infinity)
             }
@@ -257,10 +289,14 @@ struct PlayerWatchPartySyncOverlay: View {
     @ObservedObject var vlc: VLCPlayerController
     @ObservedObject var wp = WatchPartyManager.shared
     let media: WatchPartyMedia
+    var currentStreamUrl: String? = nil
+    var langMode: String = "vf"
+    var externalSubUrl: String? = nil
     @Binding var showSheet: Bool
     let onToast: (String) -> Void
 
     @State private var floatingText: String? = nil
+    @State private var lastAppliedRelayUrl: String = ""
 
     var body: some View {
         ZStack {
@@ -338,6 +374,31 @@ struct PlayerWatchPartySyncOverlay: View {
                 try? await Task.sleep(nanoseconds: 2_600_000_000)
                 if floatingText == label { floatingText = nil }
             }
+        }
+        .onChange(of: wp.activeRelay) { _, relay in
+            guard let relay, wp.isActive, !relay.relayUrl.isEmpty else { return }
+            guard relay.relayUrl != lastAppliedRelayUrl else { return }
+            if currentStreamUrl == relay.relayUrl {
+                lastAppliedRelayUrl = relay.relayUrl
+                return
+            }
+            guard let u = URL(string: relay.relayUrl) else { return }
+            lastAppliedRelayUrl = relay.relayUrl
+            wp.suppressLocalUntil = Date().addingTimeInterval(2.5)
+            vlc.play(url: u, startAtSeconds: 0, languageMode: .vf, hasExternalSubtitles: relay.relaySubUrl != nil)
+        }
+        .task(id: "\(wp.roomCode):\(wp.isHost):\(wp.shareHostStream):\(currentStreamUrl ?? "")") {
+            guard wp.isActive, wp.isHost, wp.shareHostStream else { return }
+            guard let raw = currentStreamUrl, raw.lowercased().hasPrefix("https://"),
+                  !raw.lowercased().hasPrefix(WatchPartyManager.remoteHttpsRelay.lowercased()) else { return }
+            wp.publishHostRemoteRelay(
+                rawStreamUrl: raw,
+                startSec: max(0, vlc.currentTimeSeconds),
+                langMode: langMode,
+                title: media.name,
+                episodeId: media.episodeId,
+                externalSubUrl: externalSubUrl
+            )
         }
         .task(id: "\(wp.roomCode):\(media.episodeId ?? "")") {
             guard wp.isActive else { return }

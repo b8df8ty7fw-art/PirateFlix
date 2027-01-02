@@ -48,6 +48,11 @@ HLS_ROOT.mkdir(parents=True, exist_ok=True)
 
 SESSIONS_LOCK = threading.Lock()
 SESSIONS: dict[str, dict] = {}
+WP_SHARES_LOCK = threading.Lock()
+WP_SHARES: dict[str, dict] = {}  # token -> {url, title, created_at, expires_at, room, chunks: OrderedDict}
+WP_CHUNK_BYTES = 2 * 1024 * 1024
+WP_MAX_CACHED_CHUNKS = 10
+WP_SHARE_TTL_SEC = 6 * 3600
 PROBE_CACHE: dict[str, tuple[float, dict]] = {}
 AD_SCAN_CACHE: dict[str, tuple[float, dict]] = {}
 AD_PREWARM_IN_FLIGHT: set[str] = set()
@@ -1739,6 +1744,66 @@ class HLSHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/wp/share":
+            try:
+                clen = min(int(self.headers.get("Content-Length") or 0), 32 * 1024)
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception as e:
+                self.send_json({"ok": False, "error": f"JSON invalide: {e}"}, status=400)
+                return
+            raw_url = str(payload.get("url") or "").strip()
+            room = re.sub(r"[^A-Z0-9]", "", str(payload.get("room") or "").upper())[:12]
+            title = str(payload.get("title") or "").strip()[:120]
+            pu = urllib.parse.urlparse(raw_url)
+            private_re = re.compile(
+                r"^(?:localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?|\[?::ffff:|\[?fc[0-9a-f]{2}:|\[?fd[0-9a-f]{2}:|\[?fe80:|metadata\.google\.internal$|.*\.local$|.*\.internal$|\d+$|0x[0-9a-f]+$)",
+                re.IGNORECASE,
+            )
+            if pu.scheme.lower() != "https" or not pu.hostname or private_re.match(pu.hostname) or "btih:" in raw_url.lower() or raw_url.lower().startswith("magnet:"):
+                self.send_json({"ok": False, "error": "URL HTTPS publique requise (anti-P2P/SSRF)"}, status=400)
+                return
+            direct = resolve_direct_url(raw_url)
+            now = time.time()
+            tok = hashlib.sha256(f"{room}|{direct}|{now}|{os.urandom(8).hex()}".encode("utf-8")).hexdigest()[:24]
+            with WP_SHARES_LOCK:
+                for k in [k for k, v in WP_SHARES.items() if now > v.get("expires_at", 0)]:
+                    WP_SHARES.pop(k, None)
+                if len(WP_SHARES) > 40:
+                    oldest = sorted(WP_SHARES.items(), key=lambda kv: kv[1].get("created_at", 0))[:10]
+                    for k, _ in oldest:
+                        WP_SHARES.pop(k, None)
+                WP_SHARES[tok] = {
+                    "url": direct,
+                    "title": title,
+                    "room": room,
+                    "created_at": now,
+                    "expires_at": now + WP_SHARE_TTL_SEC,
+                    "content_type": "",
+                    "content_length": 0,
+                    "chunks": collections.OrderedDict(),
+                }
+            self.send_json({
+                "ok": True,
+                "token": tok,
+                "streamPath": f"/wp/stream/{tok}",
+                "expiresIn": WP_SHARE_TTL_SEC,
+                "singleIpShield": True,
+            })
+            return
+        if path == "/wp/revoke":
+            try:
+                clen = min(int(self.headers.get("Content-Length") or 0), 8 * 1024)
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                payload = {}
+            tok = re.sub(r"[^a-f0-9]", "", str(payload.get("token") or "").lower())[:32]
+            if tok:
+                with WP_SHARES_LOCK:
+                    WP_SHARES.pop(tok, None)
+            self.send_json({"ok": True})
+            return
         if path == "/probe":
             try:
                 clen = min(int(self.headers.get("Content-Length") or 0), 256 * 1024)
@@ -1875,7 +1940,57 @@ class HLSHandler(BaseHTTPRequestHandler):
                 "fmp4Stream": True,
                 "zeroSigstop": True,
                 "trailerEngine": True,
+                "watchPartyRelay": True,
             })
+            return
+
+        if path.startswith("/wp/stream/"):
+            tok = re.sub(r"[^a-f0-9]", "", path[len("/wp/stream/"):].split("/")[0].lower())[:32]
+            with WP_SHARES_LOCK:
+                entry = WP_SHARES.get(tok)
+            if not entry or time.time() > entry.get("expires_at", 0):
+                self.send_error(404, "Watch Party relay expired")
+                return
+            upstream_url = entry["url"]
+            req_headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+            }
+            rng = self.headers.get("Range")
+            if rng:
+                req_headers["Range"] = rng
+            try:
+                req = urllib.request.Request(upstream_url, headers=req_headers, method="GET")
+                with urllib.request.urlopen(req, timeout=20) as upstream:
+                    code = getattr(upstream, "status", 200)
+                    ct = upstream.headers.get("Content-Type") or "video/mp4"
+                    cl = upstream.headers.get("Content-Length")
+                    cr = upstream.headers.get("Content-Range")
+                    self.send_response(code)
+                    self.send_cors_headers()
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "no-store")
+                    if cl:
+                        self.send_header("Content-Length", cl)
+                    if cr:
+                        self.send_header("Content-Range", cr)
+                    self.end_headers()
+                    if self.command == "HEAD":
+                        return
+                    while True:
+                        buf = upstream.read(128 * 1024)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                log(f"[WP-Relay] Erreur stream {tok[:8]}: {e}")
+                try:
+                    self.send_error(502, "Upstream relay error")
+                except Exception:
+                    pass
             return
 
         if path == "/trailer/resolve":

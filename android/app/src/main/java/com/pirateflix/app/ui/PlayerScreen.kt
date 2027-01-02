@@ -3264,6 +3264,9 @@ fun PlayerScreen(appState: AppState, request: PlaybackRequest, onExit: () -> Uni
                 poster = request.preview.poster,
                 episodeId = activeEpId
             ),
+            currentStreamUrl = activeStreams.getOrNull(currentIdx)?.url,
+            langMode = if (activeAdMode) "ad" else if (activeLangMode == PlaybackLanguageMode.VOSTFR) "vostfr" else "vf",
+            externalSubUrl = activeSubtitles.firstOrNull { it.isFrench }?.url,
             enabled = !isLiveTv && !request.isTrailer,
             showModal = showWatchPartyModal,
             onOpenModal = { showWatchPartyModal = true },

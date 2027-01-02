@@ -171,6 +171,7 @@ fun ProfilePickerScreen(appState: AppState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showAddForm by remember { mutableStateOf(false) }
+    var showGuestWpDialog by remember { mutableStateOf(false) }
     var showNuvioEmailForm by remember { mutableStateOf(false) }
     var nuvioEmailIn by remember { mutableStateOf("") }
     var nuvioPassIn by remember { mutableStateOf("") }
@@ -822,6 +823,21 @@ fun ProfilePickerScreen(appState: AppState) {
                     }
                 )
             }
+            PirateFlixFocusButton(
+                text = "Watch Party (Invité)",
+                icon = Icons.Default.Groups,
+                primary = false,
+                onClick = { showGuestWpDialog = true }
+            )
+        }
+        if (showGuestWpDialog) {
+            WatchPartyDialog(
+                appState = appState,
+                contextMedia = null,
+                isCurrentlyPlaying = false,
+                forceGuestMode = appState.activeProfile == null,
+                onDismiss = { showGuestWpDialog = false }
+            )
         }
     }
 }

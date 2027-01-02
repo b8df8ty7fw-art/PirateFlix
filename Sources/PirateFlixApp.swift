@@ -474,6 +474,7 @@ struct PirateFlixApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var appState = AppState()
     @State private var didRunInitialNuvioSync = false
+    @State private var wpRelayPlaybackRequest: PlaybackRequest? = nil
     @State private var iosSelectedTab: Int = 0
     @State private var iosScrubTabId: Int? = nil
     @State private var iosBarWidth: CGFloat = 320
@@ -882,8 +883,9 @@ struct PirateFlixApp: App {
             .onOpenURL { url in
                 let raw = url.absoluteString
                 if raw.contains("wp=") || raw.lowercased().hasPrefix("pirateflix://wp/") {
-                    let nm = appState.activeProfile?.name ?? "Ami"
-                    WatchPartyManager.shared.joinRoom(rawInput: raw, myName: nm)
+                    let isGuest = appState.activeProfile == nil
+                    let nm = appState.activeProfile?.name ?? "Invité"
+                    WatchPartyManager.shared.joinRoom(rawInput: raw, myName: nm, guestMode: isGuest)
                 } else {
                     appState.handleDeepLink(url)
                 }
@@ -894,6 +896,52 @@ struct PirateFlixApp: App {
                 appState.showProfilePicker = false
                 appState.showIntroNow = false
                 appState.pendingDeepLink = DeepLinkTarget(preview: media.toPreview(), episodeId: media.episodeId, autoPlay: true)
+            }
+            .onReceive(WatchPartyManager.shared.$pendingOpenRelay) { relay in
+                guard let relay else { return }
+                WatchPartyManager.shared.clearPendingOpenRelay()
+                if wpRelayPlaybackRequest?.streams.first?.url == relay.relayUrl { return }
+                appState.showIntroNow = false
+                let m = WatchPartyManager.shared.currentMedia
+                let prev = m?.toPreview() ?? MetaPreview(
+                    id: "wp_\(WatchPartyManager.shared.roomCode)",
+                    type: "movie",
+                    name: relay.relayTitle,
+                    poster: nil,
+                    background: nil,
+                    description: nil,
+                    releaseInfo: nil,
+                    imdbRating: nil,
+                    genres: nil
+                )
+                let subs: [StremioSubtitle] = relay.relaySubUrl.map {
+                    [StremioSubtitle(id: "wp_sub", url: $0, lang: "fre")]
+                } ?? []
+                wpRelayPlaybackRequest = PlaybackRequest(
+                    preview: prev,
+                    streams: [
+                        StremioStream(
+                            name: "🛡️ Relais HTTPS Watch Party",
+                            title: relay.relayTitle,
+                            description: "Serveur distant HTTPS (Mode Invité • 1 IP AllDebrid)",
+                            url: relay.relayUrl
+                        )
+                    ],
+                    startIndex: 0,
+                    subtitles: subs,
+                    selectedSubtitle: subs.first,
+                    title: relay.relayTitle,
+                    episodeId: relay.relayEpId,
+                    episodeTitle: nil,
+                    allEpisodes: [],
+                    startAtSeconds: 0,
+                    canonicalContentId: prev.id
+                )
+            }
+            .fullScreenCover(item: $wpRelayPlaybackRequest) { req in
+                PlayerScreen(request: req)
+                    .id(req.id)
+                    .environmentObject(appState)
             }
             .fullScreenCover(item: $appState.pendingDeepLink) { target in
                 NavigationStack {

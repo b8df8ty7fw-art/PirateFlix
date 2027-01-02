@@ -54,6 +54,17 @@ struct WatchPartyFloatingReaction: Equatable {
     let author: String
 }
 
+struct WatchPartyRelayInfo: Equatable, Hashable {
+    let relayUrl: String
+    let relayStartOffset: Double
+    let relayDuration: Double
+    let relaySubUrl: String?
+    let relayServer: String
+    let relayVersion: Int64
+    let relayTitle: String
+    let relayEpId: String?
+}
+
 @MainActor
 final class WatchPartyManager: ObservableObject {
     static let shared = WatchPartyManager()
@@ -61,6 +72,8 @@ final class WatchPartyManager: ObservableObject {
     private let relayBase = "https://ntfy.envs.net"
     private let topicPrefix = "pirateflix-wp-"
     private let shareOrigin = "https://b8df8ty7fw-art.github.io/PirateFlix/"
+    // Serveur distant permanent HTTPS (PC éteint OK, 1 seul conteneur / 1 seule IP pour AllDebrid)
+    static let remoteHttpsRelay = "https://pinceflix-hls-v3.onrender.com"
 
     let clientId: String = "wp_ios_\(UUID().uuidString.prefix(8).lowercased())"
 
@@ -68,6 +81,13 @@ final class WatchPartyManager: ObservableObject {
     @Published private(set) var isHost: Bool = false
     @Published private(set) var hostId: String = ""
     @Published private(set) var hostOnly: Bool = false
+    @Published private(set) var shareHostStream: Bool = true
+    @Published private(set) var isGuestMode: Bool = false
+    @Published var guestDisplayName: String = ""
+    @Published private(set) var remoteServerReady: Bool = false
+    @Published private(set) var relayStatusText: String = "🌐 Serveur distant HTTPS prêt (PC éteint OK • 1 IP AllDebrid)"
+    @Published private(set) var activeRelay: WatchPartyRelayInfo? = nil
+    @Published private(set) var pendingOpenRelay: WatchPartyRelayInfo? = nil
     @Published private(set) var currentMedia: WatchPartyMedia? = nil
     @Published private(set) var statusText: String = "Prêt"
     @Published private(set) var members: [WatchPartyMember] = []
@@ -85,8 +105,150 @@ final class WatchPartyManager: ObservableObject {
     private var seq: Int = 0
     private var myDisplayName: String = "Ami"
     private var lastAutoOpenedKey: String = ""
+    private var lastRelaySourceUrl: String = ""
+    private var relayPublishing: Bool = false
 
     var isActive: Bool { !roomCode.isEmpty }
+
+    static func isAllowedRemoteRelayUrl(_ rawUrl: String?) -> Bool {
+        guard let s = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              s.lowercased().hasPrefix("https://"),
+              !s.lowercased().contains("btih:"),
+              !s.lowercased().hasPrefix("magnet:"),
+              let u = URL(string: s),
+              let h = u.host?.lowercased(), !h.isEmpty else { return false }
+        if h == "localhost" || h == "0.0.0.0" || h.hasPrefix("127.") || h.hasPrefix("10.") || h.hasPrefix("192.168.") { return false }
+        if h.hasSuffix(".trycloudflare.com") || h.hasSuffix(".workers.dev") || h.hasSuffix(".local") { return false }
+        return true
+    }
+
+    func prewakeRemoteRelay() {
+        Task {
+            guard let url = URL(string: "\(Self.remoteHttpsRelay)/health") else { return }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 35
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                self.remoteServerReady = true
+                if self.activeRelay == nil {
+                    self.relayStatusText = "🛡️ Serveur distant HTTPS prêt (PC éteint OK • 1 IP AllDebrid)"
+                }
+            }
+        }
+    }
+
+    func setShareHostStreamEnabled(_ enabled: Bool) {
+        guard isHost else { return }
+        shareHostStream = enabled
+        if enabled {
+            relayStatusText = "🛡️ Partage HTTPS distant activé (1 IP AllDebrid)"
+            prewakeRemoteRelay()
+        } else {
+            activeRelay = nil
+            lastRelaySourceUrl = ""
+            relayStatusText = "Partage HTTPS désactivé (chaque membre utilise son addon)."
+        }
+    }
+
+    func publishHostRemoteRelay(
+        rawStreamUrl: String?,
+        startSec: Double,
+        langMode: String,
+        title: String,
+        episodeId: String?,
+        externalSubUrl: String? = nil
+    ) {
+        guard isActive, isHost, shareHostStream else { return }
+        let raw = (rawStreamUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.lowercased().hasPrefix("https://"),
+              !raw.lowercased().hasPrefix(Self.remoteHttpsRelay.lowercased()) else { return }
+        if relayPublishing || (raw == lastRelaySourceUrl && activeRelay != nil) { return }
+        relayPublishing = true
+        lastRelaySourceUrl = raw
+        relayStatusText = "⏳ Préparation du flux HTTPS distant (protection AllDebrid 1 IP)..."
+
+        Task {
+            let safeStart = max(0, Int(startSec))
+            let safeLang = langMode.isEmpty ? "vf" : langMode.lowercased()
+            var comps = URLComponents(string: "\(Self.remoteHttpsRelay)/hls/start") ?? URLComponents()
+            comps.queryItems = [
+                URLQueryItem(name: "url", value: raw),
+                URLQueryItem(name: "t", value: String(safeStart)),
+                URLQueryItem(name: "lang", value: safeLang),
+                URLQueryItem(name: "single", value: "1"),
+                URLQueryItem(name: "hevc", value: "0")
+            ]
+            guard let reqUrl = comps.url else {
+                self.relayPublishing = false
+                self.lastRelaySourceUrl = ""
+                return
+            }
+            var parsed: [String: Any]? = nil
+            for attempt in 0..<2 {
+                var req = URLRequest(url: reqUrl)
+                req.timeoutInterval = 55
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   (obj["ok"] as? Bool) == true,
+                   let pl = obj["playlistUrl"] as? String, !pl.isEmpty {
+                    parsed = obj
+                    break
+                }
+                if attempt == 0 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+            }
+            self.relayPublishing = false
+            guard let obj = parsed, let pPath = obj["playlistUrl"] as? String else {
+                self.lastRelaySourceUrl = ""
+                self.relayStatusText = "⚠️ Relais HTTPS distant occupé — lecture locale conservée."
+                return
+            }
+            let fullPl = pPath.hasPrefix("http") ? pPath : "\(Self.remoteHttpsRelay)\(pPath)"
+            var subUrl: String? = nil
+            if let subs = obj["subtitleTracks"] as? [[String: Any]] {
+                for s in subs {
+                    if let u = s["url"] as? String, !u.isEmpty {
+                        let fullS = u.hasPrefix("http") ? u : "\(Self.remoteHttpsRelay)\(u)"
+                        if (s["isFrench"] as? Bool) == true { subUrl = fullS; break }
+                        if subUrl == nil { subUrl = fullS }
+                    }
+                }
+            }
+            if subUrl == nil, let ext = externalSubUrl, ext.lowercased().hasPrefix("https://"),
+               let enc = ext.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                subUrl = "\(Self.remoteHttpsRelay)/proxy/sub?url=\(enc)"
+            }
+            let info = WatchPartyRelayInfo(
+                relayUrl: fullPl,
+                relayStartOffset: (obj["startOffset"] as? Double) ?? Double(safeStart),
+                relayDuration: (obj["duration"] as? Double) ?? 0,
+                relaySubUrl: subUrl,
+                relayServer: Self.remoteHttpsRelay,
+                relayVersion: Int64(Date().timeIntervalSince1970 * 1000.0),
+                relayTitle: title.isEmpty ? (self.currentMedia?.name ?? "Watch Party") : title,
+                relayEpId: episodeId
+            )
+            self.activeRelay = info
+            self.remoteServerReady = true
+            self.relayStatusText = "🟢 Flux HTTPS distant actif • Invités sans compte OK • 1 IP AllDebrid"
+            self.lastToast = (UUID(), "🛡️ Flux HTTPS distant partagé (AllDebrid protégé)")
+            self.seq += 1
+            var payload: [String: Any] = [
+                "op": "relay",
+                "hostId": self.clientId,
+                "hostName": self.myDisplayName,
+                "hostOnly": self.hostOnly,
+                "relay": self.relayDict(info),
+                "pos": max(self.lastKnownHostPosSec, Double(safeStart)),
+                "playing": true,
+                "seq": self.seq
+            ]
+            if let m = self.currentMedia { payload["media"] = self.mediaDict(m) }
+            await self.publish(payload)
+        }
+    }
+
+    func clearPendingOpenRelay() { pendingOpenRelay = nil }
 
     private init() {}
 
@@ -150,10 +312,15 @@ final class WatchPartyManager: ObservableObject {
     }
 
     @discardableResult
-    func joinRoom(rawInput: String, myName: String) -> Bool {
+    func joinRoom(rawInput: String, myName: String, guestMode: Bool = false) -> Bool {
         guard let parsed = Self.parseShareInput(rawInput) else { return false }
+        isGuestMode = guestMode
+        if guestMode {
+            let trimmed = myName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guestDisplayName = String((trimmed.isEmpty ? "Invité" : trimmed).prefix(24))
+        }
         connectRoom(code: parsed.0, asHost: false, initialMedia: parsed.1, myName: myName)
-        if let m = parsed.1 {
+        if let m = parsed.1, !guestMode {
             lastAutoOpenedKey = "\(m.type):\(m.id):\(m.episodeId ?? "")"
             pendingOpenMedia = m
         }
@@ -161,16 +328,21 @@ final class WatchPartyManager: ObservableObject {
     }
 
     private func connectRoom(code: String, asHost: Bool, initialMedia: WatchPartyMedia?, myName: String) {
+        let keepGuest = isGuestMode && !asHost
         disconnectInternal(sendBye: false)
+        isGuestMode = keepGuest
         let trimmed = myName.trimmingCharacters(in: .whitespacesAndNewlines)
-        myDisplayName = String((trimmed.isEmpty ? "Ami" : trimmed).prefix(24))
+        myDisplayName = String((trimmed.isEmpty ? (keepGuest ? "Invité" : "Ami") : trimmed).prefix(24))
         roomCode = code
         isHost = asHost
         hostId = asHost ? clientId : ""
         hostOnly = false
         currentMedia = initialMedia
         lastAutoOpenedKey = ""
-        statusText = asHost ? "🟢 Hôte • Synchro active" : "🟢 Connecté • Synchro active"
+        lastRelaySourceUrl = ""
+        activeRelay = nil
+        if asHost && shareHostStream { prewakeRemoteRelay() }
+        statusText = asHost ? "🟢 Hôte • Synchro active" : (keepGuest ? "🛡️ Mode Invité • En attente du flux HTTPS" : "🟢 Connecté • Synchro active")
         members = [WatchPartyMember(id: clientId, name: myDisplayName, isHost: asHost, lastSeen: Date())]
         chatMessages = [WatchPartyChatItem(author: "", text: asHost ? "Salle \(code) créée. Partagez le lien à vos amis !" : "Connexion à la salle \(code)...", isSystem: true)]
 
@@ -220,6 +392,9 @@ final class WatchPartyManager: ObservableObject {
         isHost = false
         hostId = ""
         hostOnly = false
+        isGuestMode = false
+        activeRelay = nil
+        lastRelaySourceUrl = ""
         currentMedia = nil
         members = []
         statusText = "Déconnecté"
@@ -261,6 +436,9 @@ final class WatchPartyManager: ObservableObject {
         if let m = media ?? currentMedia {
             payload["media"] = mediaDict(m)
         }
+        if let r = activeRelay {
+            payload["relay"] = relayDict(r)
+        }
         Task { await publish(payload) }
     }
 
@@ -291,6 +469,42 @@ final class WatchPartyManager: ObservableObject {
     }
 
     func clearPendingOpenMedia() { pendingOpenMedia = nil }
+
+    private func relayDict(_ r: WatchPartyRelayInfo) -> [String: Any] {
+        var d: [String: Any] = [
+            "relayUrl": r.relayUrl,
+            "relayStartOffset": r.relayStartOffset,
+            "relayDuration": r.relayDuration,
+            "relaySubUrl": r.relaySubUrl ?? "",
+            "relayServer": r.relayServer,
+            "relayVersion": r.relayVersion,
+            "relayTitle": r.relayTitle
+        ]
+        if let ep = r.relayEpId, !ep.isEmpty { d["relayEpId"] = ep }
+        return d
+    }
+
+    private func parseRelayDict(_ d: [String: Any]?) -> WatchPartyRelayInfo? {
+        guard let d,
+              let u = (d["relayUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              Self.isAllowedRemoteRelayUrl(u) else { return nil }
+        let subRaw = (d["relaySubUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = (subRaw != nil && Self.isAllowedRemoteRelayUrl(subRaw)) ? subRaw : nil
+        let ver: Int64 = (d["relayVersion"] as? Int64)
+            ?? (d["relayVersion"] as? Int).map(Int64.init)
+            ?? (d["relayVersion"] as? Double).map(Int64.init)
+            ?? Int64(Date().timeIntervalSince1970 * 1000.0)
+        return WatchPartyRelayInfo(
+            relayUrl: u,
+            relayStartOffset: (d["relayStartOffset"] as? Double) ?? 0,
+            relayDuration: (d["relayDuration"] as? Double) ?? 0,
+            relaySubUrl: sub,
+            relayServer: (d["relayServer"] as? String) ?? Self.remoteHttpsRelay,
+            relayVersion: ver,
+            relayTitle: (d["relayTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Watch Party",
+            relayEpId: (d["relayEpId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        )
+    }
 
     private func mediaDict(_ m: WatchPartyMedia) -> [String: Any] {
         var d: [String: Any] = [
@@ -357,11 +571,34 @@ final class WatchPartyManager: ObservableObject {
         case "bye":
             members.removeAll { $0.id == senderId }
             addChat(author: "", text: "\(senderName) a quitté la salle.", isSystem: true)
+        case "relay":
+            if !msgHostId.isEmpty { hostId = msgHostId }
+            if let ho = msg["hostOnly"] as? Bool { hostOnly = ho }
+            if let m = parseMediaDict(msg["media"] as? [String: Any]) { currentMedia = m }
+            if let r = parseRelayDict(msg["relay"] as? [String: Any]) {
+                let changed = activeRelay?.relayVersion != r.relayVersion || activeRelay?.relayUrl != r.relayUrl
+                activeRelay = r
+                relayStatusText = "🛡️ Flux HTTPS sécurisé reçu (0 compte requis)"
+                if changed {
+                    addChat(author: "", text: "🛡️ Flux HTTPS distant reçu (\(r.relayTitle)).", isSystem: true)
+                    pendingOpenRelay = r
+                }
+                let playing = (msg["playing"] as? Bool) ?? true
+                let targetPos = ((msg["pos"] as? Double) ?? 0) + (playing ? latencySec : 0)
+                remoteControl = WatchPartyRemoteControl(nonce: UUID(), action: "state", positionSec: targetPos, playing: playing, senderName: senderName, forceSeek: true)
+            }
         case "state":
             if !msgHostId.isEmpty { hostId = msgHostId }
             if let ho = msg["hostOnly"] as? Bool { hostOnly = ho }
             if let m = parseMediaDict(msg["media"] as? [String: Any]) {
                 currentMedia = m
+            }
+            if let r = parseRelayDict(msg["relay"] as? [String: Any]) {
+                let changed = activeRelay?.relayVersion != r.relayVersion || activeRelay?.relayUrl != r.relayUrl
+                activeRelay = r
+                relayStatusText = "🛡️ Flux HTTPS sécurisé reçu (0 compte requis)"
+                if changed { pendingOpenRelay = r }
+            } else if let m = currentMedia, !isGuestMode {
                 let k = "\(m.type):\(m.id):\(m.episodeId ?? "")"
                 if k != lastAutoOpenedKey {
                     lastAutoOpenedKey = k

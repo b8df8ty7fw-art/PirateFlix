@@ -1636,7 +1636,7 @@
   }
 
   function saveWatchProgress(position, duration, useKeepalive = false) {
-    if (state.isLiveTvPlayback || !state.currentPreview || !Number.isFinite(position) || position < 1) return;
+    if (!activeProfile() || state.isLiveTvPlayback || !state.currentPreview || !Number.isFinite(position) || position < 1) return;
     let safeDur = Number.isFinite(duration) ? duration : 0;
     if (safeDur < 30 && state.hlsTotalDuration > 30) safeDur = state.hlsTotalDuration;
     if (safeDur < 30) {
@@ -15933,6 +15933,17 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
       tryNextSourceOrFallback("Flux bloqué par le Bouclier Anti-P2P & HTTPS");
       return;
     }
+    // BOUCLIER ALLDEBRID 1 IP (Watch Party Mode Invité HTTPS distant) :
+    // Quand l'hôte partage son flux aux invités via le serveur distant HTTPS (PC éteint OK),
+    // le lecteur de l'hôte bascule LUI AUSSI sur ce même relais distant dès la seconde 0 (0 double IP AllDebrid !).
+    if (!opts.isWpRelayPlayback && !state.isLiveTvPlayback && !state.isTrailerPlayback
+      && typeof wpShouldHostUseRemoteRelay === "function" && wpShouldHostUseRemoteRelay(streamUrl)) {
+      const targetStart = (opts.isExplicitSeek && opts.startSec != null)
+        ? Math.max(0, Number(opts.startSec))
+        : Math.max(0, Number(opts.startSec ?? state.pendingResumeSeconds ?? 0));
+      wpPublishHostRemoteRelay(streamUrl, targetStart, { myGen, streamObj: st });
+      return;
+    }
     // Masquer immédiatement tout encart fin d'épisode dès le lancement d'une nouvelle source + garde anti-réapparition 6,5 s !
     webNextEpTransitionGuardUntil = Date.now() + 6500;
     cancelWebNextEpCountdown();
@@ -16892,6 +16903,10 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     lastCommittedSliderSeekTs = now;
     isSeekingSlider = false;
     hideSeekPreview();
+    if (typeof wpHandleHostRelaySeek === "function" && wpHandleHostRelaySeek(val)) {
+      scheduleHudHide();
+      return;
+    }
     seekToRealSeconds(val);
     scheduleHudHide();
   }
@@ -18285,6 +18300,15 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     mkvNotice.classList.add("hidden");
     sourcesDrawer.classList.add("hidden");
     avDrawer.classList.add("hidden");
+    if (typeof wpState !== "undefined" && wpState.isGuestMode && !activeProfile()) {
+      if (wpState.roomCode) {
+        updateGuestWaitingOverlay();
+        document.getElementById("wp-guest-waiting-overlay")?.classList.remove("hidden");
+      } else {
+        showProfileScreen(false);
+      }
+      return;
+    }
     if (!wasLiveTv && playedPreview) {
       // 1er Retour depuis le lecteur -> TOUJOURS revenir sur la fiche détail exacte de la série/film regardé (jamais un autre titre ni l'accueil) !
       const detailOpenForSame = !detailOverlay.classList.contains("hidden")
@@ -22735,20 +22759,33 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     }
   }, 2000);
 
-  // ==================== WATCH PARTY TEMPS RÉEL (LIEN DE PARTAGE + CODE 6 LETTRES + SYNCHRO MULTI-PLATEFORME) ====================
+  // ==================== WATCH PARTY TEMPS RÉEL + MODE INVITÉ HTTPS DISTANT (PROTECTION ALLDEBRID 1 IP) ====================
   const WP_RELAY_BASE = "https://ntfy.envs.net";
   const WP_TOPIC_PREFIX = "pirateflix-wp-";
   const WP_SHARE_ORIGIN = "https://b8df8ty7fw-art.github.io/PirateFlix/";
+  // Serveur distant permanent HTTPS (PC 100 % ÉTEINT OK, 1 seul conteneur / 1 seule IP pour AllDebrid, JAMAIS localhost ni Cloudflare multi-IP)
+  const WP_REMOTE_HTTPS_RELAY = "https://pinceflix-hls-v3.onrender.com";
   const wpState = {
     roomCode: "",
     clientId: `wp_${Math.random().toString(36).slice(2, 10)}`,
     isHost: false,
     hostId: "",
     hostOnly: false,
+    shareHostStream: true,
+    isGuestMode: false,
+    guestName: (localStorage.getItem("pirateflix_wp_guest_name") || "").trim(),
+    remoteServerReady: false,
+    remoteServerWaking: false,
+    relayStatusMsg: "🌐 Serveur distant HTTPS prêt (PC éteint OK • 1 seule IP AllDebrid)",
+    hostOriginalStreamUrl: "",
+    activeRelay: null, // { relayUrl, relayStartOffset, relayDuration, relaySubUrl, relayServer, relayVersion, relayTitle, relayEpId }
+    lastAppliedRelayVersion: 0,
+    relayPublishing: false,
     media: null, // { id, type, name, poster, episodeId }
     pendingContextMedia: null,
     es: null,
     heartbeatTimer: null,
+    keepaliveCounter: 0,
     suppressLocalUntil: 0,
     lastSeq: 0,
     members: new Map(), // clientId -> { name, ts, isHost }
@@ -22756,6 +22793,313 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     pendingInitialSync: null,
     autoJoinedMediaKey: ""
   };
+
+  function wpIsAllowedRemoteRelayUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    const s = rawUrl.trim();
+    if (!s.startsWith("https://") || /btih:|magnet:/i.test(s)) return false;
+    try {
+      const u = new URL(s);
+      const h = (u.hostname || "").toLowerCase();
+      if (!h) return false;
+      // Interdit strictement les passerelles locales PC, tunnels temporaires et workers multi-IP
+      if (/^(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.0\.0\.0)/i.test(h)) return false;
+      if (h.endsWith(".trycloudflare.com") || h.endsWith(".workers.dev") || h.endsWith(".local")) return false;
+      return true;
+    } catch { return false; }
+  }
+
+  function wpGetRemoteRelayBase() {
+    // Priorité absolue au serveur distant permanent HTTPS (jamais PC local ni Cloudflare Edge multi-IP)
+    if (resolvedDynamicCloudUrl && wpIsAllowedRemoteRelayUrl(resolvedDynamicCloudUrl)) {
+      return resolvedDynamicCloudUrl.replace(/\/+$/, "");
+    }
+    return WP_REMOTE_HTTPS_RELAY;
+  }
+
+  function wpHasPlayableAccount() {
+    const p = activeProfile();
+    if (!p) return false;
+    const m = String(p.manifestUrl || "").trim();
+    return Boolean(m && m.startsWith("https://"));
+  }
+
+  async function wpPrewakeRemoteRelay() {
+    const base = wpGetRemoteRelayBase();
+    if (wpState.remoteServerWaking) return wpState.remoteServerReady;
+    wpState.remoteServerWaking = true;
+    if (!wpState.remoteServerReady) {
+      wpState.relayStatusMsg = "⏳ Réveil du serveur distant HTTPS en cours...";
+      renderWatchPartyUi();
+    }
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 35000);
+      const r = await fetch(`${base}/health`, { cache: "no-store", signal: ctrl.signal });
+      clearTimeout(t);
+      if (r.ok) {
+        const d = await r.json().catch(() => null);
+        if (d && (d.hls || d.watchPartyRelay)) {
+          wpState.remoteServerReady = true;
+          wpState.relayStatusMsg = "🛡️ Serveur distant HTTPS prêt (PC éteint OK • 1 seule IP AllDebrid)";
+          renderWatchPartyUi();
+          return true;
+        }
+      }
+    } catch {}
+    finally {
+      wpState.remoteServerWaking = false;
+    }
+    return wpState.remoteServerReady;
+  }
+
+  function wpShouldHostUseRemoteRelay(streamUrl) {
+    if (!wpState.roomCode || !wpState.isHost || !wpState.shareHostStream) return false;
+    if (!streamUrl || !String(streamUrl).startsWith("https://")) return false;
+    const base = wpGetRemoteRelayBase();
+    if (String(streamUrl).startsWith(base)) return false;
+    return true;
+  }
+
+  async function wpPublishHostRemoteRelay(rawStreamUrl, startSec = 0, opts = {}) {
+    if (!wpState.roomCode || !wpState.isHost || !wpState.shareHostStream) return null;
+    if (!rawStreamUrl || !String(rawStreamUrl).startsWith("https://")) return null;
+    const base = wpGetRemoteRelayBase();
+    if (String(rawStreamUrl).startsWith(base)) return wpState.activeRelay;
+    const myGen = opts.myGen || ++activePlayGeneration;
+    wpState.hostOriginalStreamUrl = rawStreamUrl;
+    wpState.relayPublishing = true;
+    wpState.relayStatusMsg = "⏳ Préparation du flux HTTPS distant (protection AllDebrid 1 IP)...";
+    renderWatchPartyUi();
+    if (!playerOverlay.classList.contains("hidden")) {
+      setSpinner(true, "Préparation du flux HTTPS Watch Party...");
+      nfSubline.textContent = "Relais serveur distant HTTPS (AllDebrid protégé 1 IP)...";
+    }
+    const safeStart = Math.max(0, Math.floor(Number(startSec || 0)));
+    const langMode = state.activeAdMode ? "ad" : (state.activeLangMode || "vf");
+    const origIso = inferWebOriginalLanguage(state.currentPreview?.originalLanguage, state.currentPreview?.country, state.currentPreview?.language, state.currentPreview?.id) || "";
+    const isAnimNow = state.currentPreview?.type === "anime"
+      || String(state.currentPreview?.id || "").toLowerCase().startsWith("kitsu:")
+      || (state.currentPreview?.genres || []).some(g => String(g).toLowerCase().includes("anim"));
+
+    const attemptStart = async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 55000);
+      try {
+        let qs = `url=${encodeURIComponent(rawStreamUrl)}&t=${safeStart}&lang=${encodeURIComponent(langMode)}&single=1&hevc=0`;
+        if (origIso) qs += `&orig=${encodeURIComponent(origIso)}`;
+        if (isAnimNow) qs += `&anim=1`;
+        const resp = await fetch(`${base}/hls/start?${qs}`, { signal: ctrl.signal });
+        clearTimeout(timer);
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.ok && data.playlistUrl) return data;
+        return null;
+      } catch {
+        clearTimeout(timer);
+        return null;
+      }
+    };
+
+    let data = await attemptStart();
+    if (!data) {
+      await wpPrewakeRemoteRelay();
+      data = await attemptStart();
+    }
+    wpState.relayPublishing = false;
+    if (!data || !data.playlistUrl) {
+      wpState.relayStatusMsg = "⚠️ Relais distant indisponible pour cette source — bascule source suivante ou lecture locale.";
+      renderWatchPartyUi();
+      showToast("⚠️ Relais HTTPS distant occupé, réessayez ou changez de source.");
+      if (!playerOverlay.classList.contains("hidden") && state.activeStreams.length) {
+        playStreamAtIndex(state.activeStreamIdx, Object.assign({}, opts, { isWpRelayPlayback: true, startSec: safeStart }));
+      }
+      return null;
+    }
+
+    const fullPlaylistUrl = data.playlistUrl.startsWith("http") ? data.playlistUrl : `${base}${data.playlistUrl}`;
+    let subProxyUrl = "";
+    if (Array.isArray(data.subtitleTracks) && data.subtitleTracks.length > 0) {
+      const frEmb = data.subtitleTracks.find(t => t && (t.isFrench || /fr|fre|fra/i.test(`${t.lang || ""} ${t.title || ""}`))) || data.subtitleTracks[0];
+      if (frEmb?.url) subProxyUrl = frEmb.url.startsWith("http") ? frEmb.url : `${base}${frEmb.url}`;
+    } else if (state.selectedSubUrl && String(state.selectedSubUrl).startsWith("https://")) {
+      subProxyUrl = `${base}/proxy/sub?url=${encodeURIComponent(state.selectedSubUrl)}`;
+    }
+
+    const relayInfo = {
+      relayUrl: fullPlaylistUrl,
+      relayStartOffset: Number(data.startOffset || safeStart),
+      relayDuration: Number(data.duration || 0),
+      relaySubUrl: subProxyUrl,
+      relayServer: base,
+      relayVersion: Date.now(),
+      relayTitle: state.activeMediaTitle || wpState.media?.name || "Watch Party",
+      relayEpId: state.currentEpisodeId || wpState.media?.episodeId || null
+    };
+    wpState.activeRelay = relayInfo;
+    wpState.lastAppliedRelayVersion = relayInfo.relayVersion;
+    wpState.remoteServerReady = true;
+    wpState.relayStatusMsg = "🟢 Flux HTTPS distant actif • Invités sans compte OK • 1 seule IP AllDebrid";
+    renderWatchPartyUi();
+
+    // Bascule immédiate de l'hôte sur le MÊME flux relais HTTPS distant (garantit 1 seule IP sur AllDebrid !)
+    await wpAttachSharedRelayToPlayer(relayInfo, {
+      pos: safeStart,
+      playing: true,
+      isGuest: false,
+      myGen
+    });
+
+    // Diffusion instantanée aux invités (JAMAIS l'URL AllDebrid, uniquement le relais HTTPS distant !)
+    const curM = wpCurrentPlayerMedia() || wpState.media;
+    wpState.media = curM;
+    wpPublish({
+      op: "relay",
+      hostId: wpState.clientId,
+      hostName: wpMyName(),
+      hostOnly: wpState.hostOnly,
+      media: curM,
+      relay: relayInfo,
+      pos: safeStart,
+      playing: true,
+      seq: ++wpState.lastSeq
+    });
+    showToast("🛡️ Flux HTTPS distant partagé aux invités (AllDebrid protégé)");
+    return relayInfo;
+  }
+
+  function wpHandleHostRelaySeek(targetSec) {
+    if (!wpState.roomCode || !wpState.isHost || !wpState.shareHostStream || !wpState.activeRelay || !wpState.hostOriginalStreamUrl) {
+      return false;
+    }
+    const off = Number(wpState.activeRelay.relayStartOffset || 0);
+    const curBufEnd = off + (Number.isFinite(videoEl.duration) ? videoEl.duration : 0);
+    const needRestart = targetSec < (off - 1.5) || (curBufEnd > off + 2 && targetSec > curBufEnd - 1.5);
+    if (!needRestart) return false;
+    wpPublishHostRemoteRelay(wpState.hostOriginalStreamUrl, targetSec);
+    return true;
+  }
+
+  async function wpAttachSharedRelayToPlayer(relayInfo, { pos = 0, playing = true, isGuest = false, myGen = null } = {}) {
+    if (!relayInfo || !wpIsAllowedRemoteRelayUrl(relayInfo.relayUrl)) return false;
+    const gen = myGen || ++activePlayGeneration;
+    wpState.activeRelay = relayInfo;
+    wpState.lastAppliedRelayVersion = Number(relayInfo.relayVersion || Date.now());
+
+    // Ouvrir le lecteur proprement même sans compte Nuvio ni profil (Mode Invité !)
+    document.getElementById("wp-guest-waiting-overlay")?.classList.add("hidden");
+    document.getElementById("wp-guest-welcome-modal")?.classList.add("hidden");
+    document.getElementById("watchparty-modal")?.classList.add("hidden");
+    profileScreen.classList.add("hidden");
+    appShell.classList.remove("hidden");
+    playerOverlay.classList.remove("hidden");
+    setBackgroundInertForPlayer(true);
+    state.isLiveTvPlayback = false;
+    state.isTrailerPlayback = false;
+    playbackEngineMode = "hls";
+    currentStreamUsedRemux = true;
+    state.activeMediaTitle = relayInfo.relayTitle || wpState.media?.name || "Watch Party";
+    const wpPlayerTitleEl = document.getElementById("player-title");
+    if (wpPlayerTitleEl) wpPlayerTitleEl.textContent = state.activeMediaTitle;
+    nfSubline.textContent = isGuest
+      ? "🛡️ Mode Invité • Flux HTTPS sécurisé synchronisé"
+      : "🛡️ Relais HTTPS distant actif (AllDebrid protégé 1 IP)";
+    state.hlsStartOffset = Number(relayInfo.relayStartOffset || 0);
+    state.hlsTotalDuration = Number(relayInfo.relayDuration || 0);
+    state.embeddedSubsAbsolute = true;
+    if (state.hlsTotalDuration > 1) {
+      nfSeek.max = String(state.hlsTotalDuration);
+      nfTimeDur.textContent = formatShortTime(state.hlsTotalDuration);
+    }
+    mkvNotice.classList.add("hidden");
+    setSpinner(true, "Connexion au flux HTTPS sécurisé...");
+    destroyHls();
+
+    const isHls = /\.m3u8(\?|$)/i.test(relayInfo.relayUrl);
+    await attachHlsOrDirect(relayInfo.relayUrl, isHls, gen);
+
+    if (relayInfo.relaySubUrl && wpIsAllowedRemoteRelayUrl(relayInfo.relaySubUrl)) {
+      state.selectedSubUrl = relayInfo.relaySubUrl;
+      state.selectedSubIsEmbedded = true;
+      if (state.userSubPref !== "off") {
+        loadSubtitleCues(relayInfo.relaySubUrl, true);
+      }
+    }
+
+    wpState.pendingInitialSync = { pos: Number(pos || 0), playing: Boolean(playing), ts: Date.now() };
+    wpApplyRemotePlayback(Number(pos || 0), Boolean(playing), true);
+    renderWatchPartyUi();
+    return true;
+  }
+
+  function updateGuestWaitingOverlay() {
+    const titleEl = document.getElementById("wp-guest-wait-title");
+    const subEl = document.getElementById("wp-guest-wait-sub");
+    const memEl = document.getElementById("wp-guest-wait-members");
+    if (titleEl) {
+      const mName = wpState.media?.name || `Salle ${wpState.roomCode}`;
+      titleEl.textContent = `${mName} • Salle ${wpState.roomCode}`;
+    }
+    if (subEl) {
+      subEl.textContent = wpState.activeRelay
+        ? "Flux HTTPS distant reçu — ouverture du lecteur..."
+        : "En attente du lancement de la vidéo par l'hôte (flux HTTPS distant, 0 compte requis)...";
+    }
+    if (memEl) {
+      memEl.innerHTML = "";
+      for (const [id, info] of wpState.members.entries()) {
+        const sp = document.createElement("span");
+        sp.className = "wp-member-pill";
+        sp.textContent = `${info.isHost ? "👑 " : ""}${info.name}${id === wpState.clientId ? " (vous)" : ""}`;
+        memEl.appendChild(sp);
+      }
+    }
+  }
+
+  function openGuestWelcomeModal(parsedReq = null) {
+    const modal = document.getElementById("wp-guest-welcome-modal");
+    const prevBox = document.getElementById("wp-guest-media-preview");
+    const posterEl = document.getElementById("wp-guest-poster");
+    const nameEl = document.getElementById("wp-guest-media-name");
+    const roomPill = document.getElementById("wp-guest-room-pill");
+    const nickInp = document.getElementById("wp-guest-name-input");
+    const codeWrap = document.getElementById("wp-guest-code-wrap");
+    const codeInp = document.getElementById("wp-guest-code-input");
+    const errEl = document.getElementById("wp-guest-error");
+    if (errEl) errEl.classList.add("hidden");
+    if (nickInp) nickInp.value = wpState.guestName || activeProfile()?.name || "";
+
+    if (parsedReq && parsedReq.code) {
+      if (codeInp) codeInp.value = parsedReq.code;
+      if (codeWrap) codeWrap.classList.add("hidden");
+      if (prevBox) prevBox.classList.remove("hidden");
+      if (roomPill) roomPill.textContent = `Salle ${parsedReq.code}`;
+      if (nameEl) nameEl.textContent = parsedReq.media?.name || `Watch Party ${parsedReq.code}`;
+      if (posterEl) {
+        posterEl.src = parsedReq.media?.poster || "pirateflix-logo.jpg?v=7.6.0";
+      }
+      modal.dataset.prefilledMedia = parsedReq.media ? JSON.stringify(parsedReq.media) : "";
+    } else {
+      if (codeInp) codeInp.value = "";
+      if (codeWrap) codeWrap.classList.remove("hidden");
+      if (prevBox) prevBox.classList.add("hidden");
+      modal.dataset.prefilledMedia = "";
+    }
+    modal?.classList.remove("hidden");
+    setTimeout(() => { try { nickInp?.focus(); } catch {} }, 80);
+  }
+
+  function wpEnterGuestMode(code, media, guestName) {
+    const cleanName = String(guestName || "Invité").trim().slice(0, 24) || "Invité";
+    wpState.isGuestMode = true;
+    wpState.guestName = cleanName;
+    try { localStorage.setItem("pirateflix_wp_guest_name", cleanName); } catch {}
+    document.getElementById("wp-guest-welcome-modal")?.classList.add("hidden");
+    profileScreen.classList.add("hidden");
+    appShell.classList.remove("hidden");
+    wpConnectRoom(code, { isHost: false, media });
+    updateGuestWaitingOverlay();
+    document.getElementById("wp-guest-waiting-overlay")?.classList.remove("hidden");
+  }
 
   function wpSanitizeRoomCode(raw) {
     const s = String(raw || "").trim();
@@ -22800,7 +23144,8 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
   }
 
   function wpMyName() {
-    return (activeProfile()?.name || "Ami").trim().slice(0, 24);
+    if (wpState.isGuestMode && wpState.guestName) return wpState.guestName.slice(0, 24);
+    return (activeProfile()?.name || wpState.guestName || "Invité").trim().slice(0, 24);
   }
 
   function wpBuildShareUrl(code, media) {
@@ -22884,6 +23229,9 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     const countEl = document.getElementById("wp-members-count");
     const pillsEl = document.getElementById("wp-members-pills");
     const hostToggle = document.getElementById("wp-host-only-toggle");
+    const relayBox = document.getElementById("wp-relay-box");
+    const shareRelayToggle = document.getElementById("wp-share-relay-toggle");
+    const relayStatusEl = document.getElementById("wp-relay-status");
     const chatLog = document.getElementById("wp-chat-log");
     const startBtn = document.getElementById("btn-wp-start-playback");
     const hudBadge = document.getElementById("wp-hud-badge");
@@ -22905,7 +23253,11 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     if (active) {
       const shareUrl = wpBuildShareUrl(wpState.roomCode, wpState.media || wpCurrentPlayerMedia());
       if (codeEl) codeEl.textContent = wpState.roomCode;
-      if (statusEl) statusEl.textContent = wpState.isHost ? "🟢 Vous êtes l'hôte • Synchro active" : "🟢 Connecté à la salle • Synchro active";
+      if (statusEl) {
+        statusEl.textContent = wpState.isHost
+          ? "🟢 Vous êtes l'hôte • Synchro active"
+          : (wpState.isGuestMode ? "🛡️ Mode Invité • Synchro HTTPS active" : "🟢 Connecté à la salle • Synchro active");
+      }
       if (linkInput) linkInput.value = shareUrl;
       if (qrImg) {
         const wantQr = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(shareUrl)}`;
@@ -22928,9 +23280,24 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
         hostToggle.checked = Boolean(wpState.hostOnly);
         hostToggle.disabled = !wpState.isHost;
       }
+      if (relayBox) {
+        relayBox.classList.toggle("hidden", !wpState.isHost && !wpState.activeRelay);
+      }
+      if (shareRelayToggle) {
+        shareRelayToggle.checked = Boolean(wpState.shareHostStream);
+        shareRelayToggle.disabled = !wpState.isHost;
+      }
+      if (relayStatusEl) {
+        relayStatusEl.textContent = wpState.isHost
+          ? wpState.relayStatusMsg
+          : (wpState.activeRelay
+            ? "🛡️ Flux HTTPS sécurisé reçu de l'hôte (aucun compte ni addon requis)"
+            : "⏳ En attente du flux HTTPS distant de l'hôte...");
+      }
       if (startBtn) {
         const isPlayingThis = !playerOverlay.classList.contains("hidden");
-        startBtn.classList.toggle("hidden", isPlayingThis || !wpState.media?.id);
+        const canLaunch = !isPlayingThis && (Boolean(wpState.activeRelay?.relayUrl) || (wpHasPlayableAccount() && Boolean(wpState.media?.id)));
+        startBtn.classList.toggle("hidden", !canLaunch);
       }
       if (chatLog) {
         chatLog.innerHTML = "";
@@ -22943,10 +23310,13 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
         });
         chatLog.scrollTop = chatLog.scrollHeight;
       }
+      if (wpState.isGuestMode && !document.getElementById("wp-guest-waiting-overlay")?.classList.contains("hidden")) {
+        updateGuestWaitingOverlay();
+      }
     } else {
       const ctxM = wpState.pendingContextMedia || wpCurrentPlayerMedia();
       if (createCard) createCard.classList.toggle("hidden", !ctxM?.id);
-      if (createLbl && ctxM?.name) createLbl.textContent = `Créez un lien instantané pour regarder « ${ctxM.name} » avec vos amis.`;
+      if (createLbl && ctxM?.name) createLbl.textContent = `Créez un lien instantané pour regarder « ${ctxM.name} » avec vos amis (même sans compte ni addon !).`;
     }
   }
 
@@ -22961,7 +23331,7 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     wpState.suppressLocalUntil = Date.now() + 1800;
     if (Number.isFinite(pos) && pos >= 0 && diff > threshold) {
       try {
-        if (typeof commitSliderSeek === "function" && state.hlsStartOffset > 0) {
+        if (typeof commitSliderSeek === "function" && state.hlsStartOffset > 0 && !wpState.activeRelay) {
           commitSliderSeek(pos);
         } else {
           videoEl.currentTime = Math.max(0, pos - (state.hlsStartOffset || 0));
@@ -22980,6 +23350,16 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
   function wpEnsureMediaOpened(media, autoPlay = true) {
     if (!media || !media.id) return;
     wpState.media = media;
+    // En Mode Invité (sans compte/addon) : on attend le flux HTTPS distant de l'hôte (0 appel addon !)
+    if (wpState.isGuestMode || !wpHasPlayableAccount()) {
+      if (wpState.activeRelay && wpIsAllowedRemoteRelayUrl(wpState.activeRelay.relayUrl)) {
+        wpAttachSharedRelayToPlayer(wpState.activeRelay, { pos: 0, playing: autoPlay, isGuest: true });
+      } else {
+        updateGuestWaitingOverlay();
+        document.getElementById("wp-guest-waiting-overlay")?.classList.remove("hidden");
+      }
+      return;
+    }
     const key = `${media.type}:${media.id}:${media.episodeId || ""}`;
     const curMeta = state.currentDetail || state.currentPreview;
     const curId = String(curMeta?.streamLookupId || curMeta?.imdb_id || curMeta?.id || "").split(":")[0];
@@ -23018,12 +23398,18 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
       showToast(`👥 ${msg.senderName || "Un ami"} a rejoint la Watch Party`);
       if (wpState.isHost || !wpState.hostId) {
         const curM = wpCurrentPlayerMedia() || wpState.media;
+        // Si l'hôte est déjà en lecture directe et n'a pas encore publié le relais HTTPS distant, on le lance maintenant !
+        if (wpState.isHost && wpState.shareHostStream && !wpState.activeRelay && !wpState.relayPublishing
+          && !playerOverlay.classList.contains("hidden") && state.currentStreamUrl) {
+          wpPublishHostRemoteRelay(state.currentStreamUrl, realCurrentTime());
+        }
         wpPublish({
           op: "state",
           hostId: wpState.hostId || wpState.clientId,
           hostName: wpMyName(),
           hostOnly: wpState.hostOnly,
           media: curM,
+          relay: wpState.activeRelay || null,
           pos: playerOverlay.classList.contains("hidden") ? 0 : realCurrentTime(),
           playing: !playerOverlay.classList.contains("hidden") && !videoEl.paused,
           seq: ++wpState.lastSeq
@@ -23040,17 +23426,45 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
       return;
     }
 
+    if (msg.op === "relay" && msg.relay && wpIsAllowedRemoteRelayUrl(msg.relay.relayUrl)) {
+      if (msg.hostId) wpState.hostId = msg.hostId;
+      if (typeof msg.hostOnly === "boolean") wpState.hostOnly = msg.hostOnly;
+      if (msg.media?.id) wpState.media = msg.media;
+      const rVer = Number(msg.relay.relayVersion || 0);
+      const targetPos = Number(msg.pos || 0) + (msg.playing ? latencySec : 0);
+      if (rVer !== wpState.lastAppliedRelayVersion || playerOverlay.classList.contains("hidden")) {
+        wpAppendChat("", `🛡️ Flux HTTPS sécurisé reçu (${msg.relay.relayTitle || "Watch Party"}).`, true);
+        wpAttachSharedRelayToPlayer(msg.relay, { pos: targetPos, playing: Boolean(msg.playing), isGuest: wpState.isGuestMode || !wpHasPlayableAccount() });
+      } else {
+        wpApplyRemotePlayback(targetPos, Boolean(msg.playing), true);
+      }
+      renderWatchPartyUi();
+      return;
+    }
+
     if (msg.op === "state") {
       if (msg.hostId) wpState.hostId = msg.hostId;
       if (typeof msg.hostOnly === "boolean") wpState.hostOnly = msg.hostOnly;
-      if (msg.media?.id) {
-        const hadMedia = Boolean(wpState.media?.id);
-        wpState.media = msg.media;
-        if (!hadMedia || playerOverlay.classList.contains("hidden")) {
+      const targetPos = Number(msg.pos || 0) + (msg.playing ? latencySec : 0);
+      if (msg.media?.id) wpState.media = msg.media;
+
+      // PRIORITÉ ABSOLUE AU RELAIS HTTPS DISTANT : fonctionne pour les invités sans compte ET protège l'AllDebrid de l'hôte !
+      if (msg.relay && wpIsAllowedRemoteRelayUrl(msg.relay.relayUrl)) {
+        const rVer = Number(msg.relay.relayVersion || 0);
+        if (rVer !== wpState.lastAppliedRelayVersion || playerOverlay.classList.contains("hidden")) {
+          wpAttachSharedRelayToPlayer(msg.relay, { pos: targetPos, playing: Boolean(msg.playing), isGuest: wpState.isGuestMode || !wpHasPlayableAccount() });
+        } else {
+          wpApplyRemotePlayback(targetPos, Boolean(msg.playing), false);
+        }
+        renderWatchPartyUi();
+        return;
+      }
+
+      if (msg.media?.id && !wpState.isGuestMode && wpHasPlayableAccount()) {
+        if (playerOverlay.classList.contains("hidden")) {
           wpEnsureMediaOpened(msg.media, Boolean(msg.playing));
         }
       }
-      const targetPos = Number(msg.pos || 0) + (msg.playing ? latencySec : 0);
       wpApplyRemotePlayback(targetPos, Boolean(msg.playing), false);
       renderWatchPartyUi();
       return;
@@ -23068,7 +23482,11 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
 
     if (msg.op === "media" && msg.media?.id) {
       wpAppendChat("", `${msg.senderName || "Hôte"} a lancé « ${msg.media.name} ».`, true);
-      wpEnsureMediaOpened(msg.media, true);
+      if (msg.relay && wpIsAllowedRemoteRelayUrl(msg.relay.relayUrl)) {
+        wpAttachSharedRelayToPlayer(msg.relay, { pos: Number(msg.pos || 0), playing: true, isGuest: wpState.isGuestMode || !wpHasPlayableAccount() });
+      } else {
+        wpEnsureMediaOpened(msg.media, true);
+      }
       renderWatchPartyUi();
       return;
     }
@@ -23105,6 +23523,17 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     wpState.members = new Map([[wpState.clientId, { name: wpMyName(), ts: Date.now(), isHost: Boolean(isHost) }]]);
     wpState.chat = [];
     wpState.autoJoinedMediaKey = "";
+    wpState.activeRelay = null;
+    wpState.lastAppliedRelayVersion = 0;
+    wpState.keepaliveCounter = 0;
+
+    if (isHost && wpState.shareHostStream) {
+      wpPrewakeRemoteRelay();
+      // Si l'hôte est DÉJÀ en train de lire une vidéo, basculer immédiatement sur le relais HTTPS distant (1 IP AllDebrid) !
+      if (!playerOverlay.classList.contains("hidden") && state.currentStreamUrl && !state.isLiveTvPlayback && !state.isTrailerPlayback) {
+        wpPublishHostRemoteRelay(state.currentStreamUrl, realCurrentTime());
+      }
+    }
 
     const topic = `${WP_TOPIC_PREFIX}${clean.toLowerCase()}`;
     try {
@@ -23125,11 +23554,15 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
       wpState.es = es;
     } catch {}
 
-    wpAppendChat("", isHost ? `Salle ${clean} créée. Partagez le lien à vos amis !` : `Connexion à la salle ${clean}...`, true);
+    wpAppendChat("", isHost ? `Salle ${clean} créée. Partagez le lien à vos amis (même sans compte !).` : `Connexion à la salle ${clean}...`, true);
 
     wpState.heartbeatTimer = setInterval(() => {
       if (!wpState.roomCode) return;
       wpState.members.set(wpState.clientId, { name: wpMyName(), ts: Date.now(), isHost: wpState.isHost });
+      wpState.keepaliveCounter++;
+      if (wpState.isHost && wpState.shareHostStream && wpState.keepaliveCounter % 24 === 0) {
+        fetch(`${wpGetRemoteRelayBase()}/health`, { cache: "no-store" }).catch(() => {});
+      }
       if (wpState.isHost) {
         const curM = wpCurrentPlayerMedia() || wpState.media;
         wpState.media = curM;
@@ -23139,6 +23572,7 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
           hostName: wpMyName(),
           hostOnly: wpState.hostOnly,
           media: curM,
+          relay: wpState.activeRelay || null,
           pos: playerOverlay.classList.contains("hidden") ? 0 : realCurrentTime(),
           playing: !playerOverlay.classList.contains("hidden") && !videoEl.paused,
           seq: ++wpState.lastSeq
@@ -23161,8 +23595,12 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     wpState.isHost = false;
     wpState.hostId = "";
     wpState.media = null;
+    wpState.activeRelay = null;
+    wpState.hostOriginalStreamUrl = "";
+    wpState.lastAppliedRelayVersion = 0;
     wpState.pendingInitialSync = null;
     wpState.members.clear();
+    document.getElementById("wp-guest-waiting-overlay")?.classList.add("hidden");
     renderWatchPartyUi();
   }
 
@@ -23181,12 +23619,51 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
 
   function openWatchPartyModal(contextMedia = null, { autoCreateIfIdle = false } = {}) {
     wpState.pendingContextMedia = contextMedia || wpCurrentPlayerMedia();
+    wpPrewakeRemoteRelay();
     if (!wpState.roomCode && autoCreateIfIdle && wpState.pendingContextMedia?.id) {
       wpConnectRoom(wpGenerateCode(), { isHost: true, media: wpState.pendingContextMedia });
     }
     renderWatchPartyUi();
     document.getElementById("watchparty-modal")?.classList.remove("hidden");
   }
+
+  document.getElementById("btn-profile-wp-guest")?.addEventListener("click", () => {
+    openGuestWelcomeModal(null);
+  });
+  document.getElementById("btn-close-wp-guest")?.addEventListener("click", () => {
+    document.getElementById("wp-guest-welcome-modal")?.classList.add("hidden");
+  });
+  document.getElementById("wp-guest-join-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const modal = document.getElementById("wp-guest-welcome-modal");
+    const nickInp = document.getElementById("wp-guest-name-input");
+    const codeInp = document.getElementById("wp-guest-code-input");
+    const errEl = document.getElementById("wp-guest-error");
+    const nick = (nickInp?.value || "").trim();
+    const parsed = wpParseShareInput(codeInp?.value || "");
+    if (!parsed || !parsed.code) {
+      if (errEl) { errEl.textContent = "Code ou lien Watch Party invalide (ex. PF4K9M)."; errEl.classList.remove("hidden"); }
+      return;
+    }
+    let preMedia = parsed.media;
+    if (!preMedia && modal?.dataset?.prefilledMedia) {
+      try { preMedia = JSON.parse(modal.dataset.prefilledMedia); } catch {}
+    }
+    if (errEl) errEl.classList.add("hidden");
+    wpEnterGuestMode(parsed.code, preMedia, nick || "Invité");
+  });
+  document.getElementById("btn-wp-guest-open-chat")?.addEventListener("click", () => {
+    openWatchPartyModal(wpState.media, { autoCreateIfIdle: false });
+  });
+  document.getElementById("btn-wp-guest-resync")?.addEventListener("click", () => {
+    wpPublish({ op: "hello" });
+    showToast("🔄 Demande du flux HTTPS à l'hôte...");
+  });
+  document.getElementById("btn-wp-guest-exit")?.addEventListener("click", () => {
+    wpDisconnectRoom(true);
+    wpState.isGuestMode = false;
+    showProfileScreen(false);
+  });
 
   document.getElementById("btn-player-watchparty")?.addEventListener("click", () => {
     openWatchPartyModal(wpCurrentPlayerMedia(), { autoCreateIfIdle: true });
@@ -23232,7 +23709,7 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     const title = `Watch Party PirateFlix — ${wpState.media?.name || wpState.roomCode}`;
     if (navigator.share) {
       try {
-        await navigator.share({ title, text: `Rejoins ma Watch Party PirateFlix (code ${wpState.roomCode}) :`, url: link });
+        await navigator.share({ title, text: `Rejoins ma Watch Party PirateFlix (mode Invité sans compte, code ${wpState.roomCode}) :`, url: link });
         return;
       } catch {}
     }
@@ -23242,6 +23719,20 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     if (!wpState.isHost) return;
     wpState.hostOnly = Boolean(ev.target.checked);
     wpPublish({ op: "hostOnly", hostOnly: wpState.hostOnly });
+  });
+  document.getElementById("wp-share-relay-toggle")?.addEventListener("change", (ev) => {
+    if (!wpState.isHost) return;
+    wpState.shareHostStream = Boolean(ev.target.checked);
+    if (wpState.shareHostStream) {
+      wpPrewakeRemoteRelay();
+      if (!playerOverlay.classList.contains("hidden") && state.currentStreamUrl && !state.isLiveTvPlayback) {
+        wpPublishHostRemoteRelay(state.currentStreamUrl, realCurrentTime());
+      }
+    } else {
+      wpState.activeRelay = null;
+      wpState.relayStatusMsg = "Partage HTTPS désactivé (chaque membre utilise son propre addon).";
+      renderWatchPartyUi();
+    }
   });
   document.querySelectorAll(".wp-react-btn").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -23262,6 +23753,10 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
   });
   document.getElementById("btn-wp-start-playback")?.addEventListener("click", () => {
     document.getElementById("watchparty-modal")?.classList.add("hidden");
+    if (wpState.activeRelay && wpIsAllowedRemoteRelayUrl(wpState.activeRelay.relayUrl)) {
+      wpAttachSharedRelayToPlayer(wpState.activeRelay, { pos: 0, playing: true, isGuest: wpState.isGuestMode || !wpHasPlayableAccount() });
+      return;
+    }
     const qp = document.getElementById("btn-quick-play");
     if (qp && !qp.classList.contains("hidden")) qp.click();
     else if (wpState.media?.id) wpEnsureMediaOpened(wpState.media, true);
@@ -23271,8 +23766,14 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
     showToast("🔄 Resynchronisation demandée...");
   });
   document.getElementById("btn-wp-leave")?.addEventListener("click", () => {
+    const wasGuest = wpState.isGuestMode && !activeProfile();
     wpDisconnectRoom(true);
+    wpState.isGuestMode = false;
     document.getElementById("watchparty-modal")?.classList.add("hidden");
+    if (wasGuest) {
+      if (!playerOverlay.classList.contains("hidden")) closePlayer();
+      showProfileScreen(false);
+    }
     showToast("Watch Party quittée.");
   });
   videoEl.addEventListener("playing", () => {
@@ -23287,13 +23788,17 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
   // Détection automatique d'un lien Watch Party partagé (?wp=CODE&t=...&id=...&ep=...&n=...)
   let pendingUrlWatchParty = wpParseShareInput(window.location.href);
   function consumePendingUrlWatchPartyIfReady() {
-    if (!pendingUrlWatchParty || !activeProfile()) return;
+    if (!pendingUrlWatchParty) return;
     const req = pendingUrlWatchParty;
     pendingUrlWatchParty = null;
     try {
       const cleanUrl = `${window.location.origin}${window.location.pathname}`;
       window.history.replaceState({}, "", cleanUrl);
     } catch {}
+    if (!wpHasPlayableAccount()) {
+      openGuestWelcomeModal(req);
+      return;
+    }
     wpConnectRoom(req.code, { isHost: false, media: req.media });
     if (req.media?.id) {
       wpEnsureMediaOpened(req.media, true);
@@ -23309,12 +23814,15 @@ Valeurs autorisées pour "media_type" : "movie" (film / film d'animation) ou "tv
   updateTrackersUi();
   refreshSettingsStatusPills();
   initGatewayAutoConfig();
-  // Si l'utilisateur ouvre directement un lien Watch Party partagé et possède déjà un profil actif -> accès direct !
-  if (pendingUrlWatchParty && activeProfile()) {
+  // Lien Watch Party partagé : accès direct si compte actif, sinon Mode Invité immédiat (0 compte, 0 addon) !
+  if (pendingUrlWatchParty && wpHasPlayableAccount()) {
     profileScreen.classList.add("hidden");
     appShell.classList.remove("hidden");
     loadHome();
     setTimeout(() => consumePendingUrlWatchPartyIfReady(), 350);
+  } else if (pendingUrlWatchParty) {
+    showProfileScreen(false);
+    setTimeout(() => consumePendingUrlWatchPartyIfReady(), 120);
   } else {
     showProfileScreen(false);
   }
